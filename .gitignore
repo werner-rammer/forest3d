@@ -1,0 +1,15 @@
+build/
+*.o
+*.so
+*.dll
+*.dylib
+tools/_bake_native.so
+tools/__pycache__/
+**/__pycache__/
+*.pyc
+testdata/*.pak
+testdata/*.elvb
+testdata/*.elv
+testdata/*.pdbb
+testdata/*.pdb
+testdata/previews/
