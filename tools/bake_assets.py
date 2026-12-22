@@ -1103,20 +1103,20 @@ def make_understory_texture(pft_code: str, size: int = 512) -> np.ndarray:
                 draw.ellipse([px - rx, py - ry, px + rx, py + ry], fill=col)
 
     else:  # shrub
-        # Deciduous understory bush branchlet with layered ovate broadleaf leaves
-        draw.line([(size * 0.5, size * 0.99), (size * 0.5, size * 0.12)], fill=(92, 74, 52, 255), width=max(5, size // 64))
-        for b in range(6):
+        # Deciduous understory bush branchlet with fine layered ovate broadleaf leaves
+        draw.line([(size * 0.5, size * 0.99), (size * 0.5, size * 0.10)], fill=(92, 74, 52, 255), width=max(4, size // 80))
+        for b in range(10):
             side = -1 if b % 2 == 0 else 1
-            by = size * (0.85 - 0.11 * b)
-            ex = size * (0.5 + side * (0.28 + 0.10 * rng.random()))
-            ey = by - size * (0.14 + 0.05 * rng.random())
-            draw.line([(size * 0.5, by), (ex, ey)], fill=(92, 74, 52, 255), width=max(3, size // 110))
-            for k in range(5):
-                t = 0.25 + 0.75 * (k / 4.0)
-                lx = size * 0.5 + (ex - size * 0.5) * t
-                ly = by + (ey - by) * t
-                rx = size * (0.070 + 0.025 * rng.random())
-                ry = size * (0.045 + 0.015 * rng.random())
+            by = size * (0.90 - 0.08 * b)
+            ex = size * (0.5 + side * (0.24 + 0.16 * rng.random()))
+            ey = by - size * (0.10 + 0.06 * rng.random())
+            draw.line([(size * 0.5, by), (ex, ey)], fill=(92, 74, 52, 255), width=max(2, size // 140))
+            for k in range(9):
+                t = 0.18 + 0.82 * (k / 8.0)
+                lx = size * 0.5 + (ex - size * 0.5) * t + size * 0.03 * (rng.random() - 0.5)
+                ly = by + (ey - by) * t + size * 0.03 * (rng.random() - 0.5)
+                rx = size * (0.026 + 0.010 * rng.random())
+                ry = size * (0.016 + 0.007 * rng.random())
                 col = (int(56 + 32 * rng.random()), int(112 + 40 * rng.random()), int(38 + 20 * rng.random()), 255)
                 draw.ellipse([lx - rx, ly - ry, lx + rx, ly + ry], fill=col)
 
@@ -1180,10 +1180,10 @@ def build_understory_mesh(pft_code: str, height: float, radius: float,
         segs = {2: 3, 1: 2, 0: 1}[detail_level]
         for k in range(n_cards):
             ang = 2.0 * math.pi * k / n_cards + 0.35 * rng.random()
-            rad_off = radius * 0.42 * math.sqrt(rng.random())
+            rad_off = (radius * 0.12 * rng.random()) if (k % 2 == 0) else (radius * (0.16 + 0.20 * math.sqrt(rng.random())))
             cx = rad_off * math.cos(ang)
             cz = rad_off * math.sin(ang)
-            add_arched_card(cx, cz, ang, radius * 0.90, height * (0.72 + 0.32 * rng.random()), radius * 0.25, segs)
+            add_arched_card(cx, cz, ang, radius * 0.90, height * (0.72 + 0.32 * rng.random()), radius * 0.16, segs)
 
     else:  # shrub (multi-stem woody bush + layered foliage cards)
         n_cards = {2: 24, 1: 10, 0: 4}[detail_level]

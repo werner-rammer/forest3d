@@ -95,16 +95,21 @@ public:
     QImage renderToImage(int width,
                          int height,
                          const HighQualityStillOptions& hqOpts,
-                         std::string* outError = nullptr);
+                         std::string* outError = nullptr,
+                         std::function<bool(int, int)> progressCb = nullptr);
 
     // Capture current viewport or render an offline multi-sample high-quality still PNG.
     bool saveViewportScreenshot(const std::string& pngPath, int width = 0, int height = 0, std::string* outError = nullptr);
-    bool renderAndSaveHighQualityStill(const std::string& pngPath, int samples = 16, std::string* outError = nullptr);
+    bool renderAndSaveHighQualityStill(const std::string& pngPath,
+                                       int samples = 16,
+                                       std::string* outError = nullptr,
+                                       std::function<bool(int, int)> progressCb = nullptr);
     bool renderAndSaveHighQualityStill(const std::string& pngPath,
                                        int width,
                                        int height,
                                        const HighQualityStillOptions& opts,
-                                       std::string* outError = nullptr);
+                                       std::string* outError = nullptr,
+                                       std::function<bool(int, int)> progressCb = nullptr);
 
     // Synchronous offline fly-around / spline export to MP4 (via VideoRecorder) or PNG sequence (when outputPath has '$' or '.png').
     // Optional progressCb(frameIdx1Based, totalFrames) returns false to abort early.
@@ -148,6 +153,7 @@ signals:
     void animationFinished();
     void cameraModeChanged(forest3d::ForestWidget::CameraMode mode);
     void stepInStateChanged(bool steppedIn);
+    void terrainClicked(float wx, float wy, float wz, float distanceM);
 
 protected:
     void initializeGL() override;
@@ -226,6 +232,8 @@ private:
     std::vector<CameraKeyframe> m_animKeyframes;
 
     QPoint                     m_lastMousePos;
+    QPoint                     m_pressPos;
+    bool                       m_leftClickCandidate = false;
     Qt::MouseButtons           m_mouseButtons = Qt::NoButton;
     QSet<int>                  m_keysDown;
 
