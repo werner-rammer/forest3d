@@ -2,7 +2,7 @@
 # forest3d.pri — qmake6 include file for embedding libforest3d into iLand GUI
 # ------------------------------------------------------------------------------
 # Include ONLY from src/iland/iland.pro (keep headless src/ilandc untouched):
-#     include($$PWD/../../../forest3d/forest3d.pri)
+#     include($$PWD/../3rdparty/forest3d/forest3d.pri)
 # ------------------------------------------------------------------------------
 
 CONFIG += c++17

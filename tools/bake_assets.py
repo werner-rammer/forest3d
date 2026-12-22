@@ -576,69 +576,269 @@ def pack_quantized_vertices(sm: SubmeshData, aabb_min: np.ndarray, aabb_max: np.
 def make_broken_snag_from_wood(wood_sm: SubmeshData, snap_frac: float, radial_keep: float,
                                bark_mat_id: int, seed: int = 1) -> SubmeshData:
     """Derives a standing snag from a real ModelSpecies wood mesh by stripping foliage,
-    optionally snapping the upper stem with a jagged fracture, and pruning outer twigs."""
+    exact-clipping the upper stem along an organic fracture surface, removing severed
+    floating branch fragments, and sealing snapped tops with an outward-facing cap."""
     rng = np.random.default_rng(seed)
-    v = wood_sm.verts.copy()
-    n = wood_sm.normals.copy()
-    uv = wood_sm.uvs.copy()
-    t = wood_sm.tris.copy()
+    v = wood_sm.verts.astype(np.float32, copy=True)
+    n = wood_sm.normals.astype(np.float32, copy=True)
+    uv = wood_sm.uvs.astype(np.float32, copy=True)
+    t = wood_sm.tris.astype(np.uint32, copy=True)
 
     ymin = float(v[:, 1].min())
     ymax = float(v[:, 1].max())
     h = max(0.2, ymax - ymin)
     snap_y = ymin + snap_frac * h
 
-    # Slight organic jagged fracture height variation by azimuth
-    ang = np.arctan2(v[:, 2], v[:, 0])
-    jagged = 0.03 * h * (0.6 * np.sin(3.0 * ang + seed) + 0.4 * np.cos(5.0 * ang - seed * 0.7))
     r_xz = np.sqrt(v[:, 0] ** 2 + v[:, 2] ** 2)
-    max_r = max(0.2, float(np.percentile(r_xz, 98)))
-    r_limit = max(0.35, radial_keep * max_r)
+    base_mask = v[:, 1] <= (ymin + 0.15 * h)
+    base_trunk_r = float(np.median(r_xz[base_mask])) if np.any(base_mask) else 0.35
 
-    keep_v = (v[:, 1] <= (snap_y + jagged)) & (r_xz <= r_limit)
-    keep_t = keep_v[t[:, 0]] & keep_v[t[:, 1]] & keep_v[t[:, 2]]
-    if not np.any(keep_t):
-        keep_t = np.ones(len(t), dtype=bool)
-    sel_t = t[keep_t]
-    uniq, inv = np.unique(sel_t, return_inverse=True)
+    # Estimate trunk radius & axis center near the fracture height
+    band_mask = (v[:, 1] >= (snap_y - 0.12 * h)) & (v[:, 1] <= (snap_y + 0.05 * h))
+    if np.count_nonzero(band_mask) >= 6:
+        bv = v[band_mask]
+        br = r_xz[band_mask]
+        core_sel = br <= max(0.85, np.percentile(br, 35))
+        if np.count_nonzero(core_sel) >= 4:
+            cx = float(np.median(bv[core_sel, 0]))
+            cz = float(np.median(bv[core_sel, 2]))
+            est_r = float(np.clip(np.median(np.sqrt((bv[core_sel, 0] - cx) ** 2 + (bv[core_sel, 2] - cz) ** 2)), 0.10, 0.80))
+        else:
+            cx = float(np.median(bv[:, 0]))
+            cz = float(np.median(bv[:, 2]))
+            est_r = float(np.clip(np.median(br), 0.10, 0.80))
+    else:
+        cx, cz, est_r = 0.0, 0.0, float(np.clip(base_trunk_r, 0.10, 0.80))
+
+    # 1. Optional radial pruning (skip when radial_keep >= 0.99 so DC1 keeps full skeleton)
+    if radial_keep < 0.99:
+        max_r = max(0.2, float(np.percentile(r_xz, 98)))
+        r_limit = max(0.35, radial_keep * max_r)
+        keep_r = r_xz <= r_limit
+        keep_t = keep_r[t[:, 0]] & keep_r[t[:, 1]] & keep_r[t[:, 2]]
+        if np.any(keep_t):
+            t = t[keep_t]
+
+    # 2. Exact triangle clipping at organic fracture surface y_cut(ang)
+    def cut_height(px: float, pz: float) -> float:
+        a = math.atan2(pz - cz, px - cx)
+        return snap_y + jagged_amp * (0.6 * math.sin(3.0 * a + seed) + 0.4 * math.cos(5.0 * a - seed * 0.7))
+
+    jagged_amp = min(0.015 * h, max(0.10, 0.35 * est_r))
+    if snap_frac < 0.99 and len(t) > 0:
+        ang_all = np.arctan2(v[:, 2] - cz, v[:, 0] - cx)
+        y_cut_all = snap_y + jagged_amp * (0.6 * np.sin(3.0 * ang_all + seed) + 0.4 * np.cos(5.0 * ang_all - seed * 0.7))
+        f_all = v[:, 1] - y_cut_all
+
+        f0 = f_all[t[:, 0]]
+        f1 = f_all[t[:, 1]]
+        f2 = f_all[t[:, 2]]
+        in_all = (f0 <= 0.0) & (f1 <= 0.0) & (f2 <= 0.0)
+        out_all = (f0 > 0.0) & (f1 > 0.0) & (f2 > 0.0)
+
+        kept_tris = t[in_all]
+        straddle_tris = t[~in_all & ~out_all]
+
+        extra_v: List[List[float]] = []
+        extra_n: List[List[float]] = []
+        extra_uv: List[List[float]] = []
+        extra_t: List[List[int]] = []
+        next_idx = len(v)
+
+        def interp_edge(ia: int, ib: int, fa: float, fb: float) -> int:
+            nonlocal next_idx
+            denom = fa - fb
+            alpha = 0.0 if abs(denom) < 1e-8 else float(np.clip(fa / denom, 0.0, 1.0))
+            p = v[ia] + alpha * (v[ib] - v[ia])
+            nn = n[ia] + alpha * (n[ib] - n[ia])
+            nl = float(np.linalg.norm(nn))
+            if nl > 1e-6:
+                nn = nn / nl
+            else:
+                nn = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+            uuv = uv[ia] + alpha * (uv[ib] - uv[ia])
+            extra_v.append([float(p[0]), float(p[1]), float(p[2])])
+            extra_n.append([float(nn[0]), float(nn[1]), float(nn[2])])
+            extra_uv.append([float(uuv[0]), float(uuv[1])])
+            idx_new = next_idx
+            next_idx += 1
+            return idx_new
+
+        for tri in straddle_tris:
+            ids = [int(tri[0]), int(tri[1]), int(tri[2])]
+            fs = [float(f_all[ids[0]]), float(f_all[ids[1]]), float(f_all[ids[2]])]
+            ins = [k for k in range(3) if fs[k] <= 0.0]
+            if len(ins) == 1:
+                k0 = ins[0]
+                k1 = (k0 + 1) % 3
+                k2 = (k0 + 2) % 3
+                i0, i1, i2 = ids[k0], ids[k1], ids[k2]
+                e01 = interp_edge(i0, i1, fs[k0], fs[k1])
+                e02 = interp_edge(i0, i2, fs[k0], fs[k2])
+                extra_t.append([i0, e01, e02])
+            elif len(ins) == 2:
+                # Find the single outside vertex and rotate cyclically to preserve winding
+                k_out = [k for k in range(3) if fs[k] > 0.0][0]
+                k0 = (k_out + 1) % 3
+                k1 = (k_out + 2) % 3
+                i0, i1, io = ids[k0], ids[k1], ids[k_out]
+                e1o = interp_edge(i1, io, fs[k1], fs[k_out])
+                e0o = interp_edge(i0, io, fs[k0], fs[k_out])
+                extra_t.append([i0, i1, e1o])
+                extra_t.append([i0, e1o, e0o])
+
+        if extra_v:
+            v = np.ascontiguousarray(np.vstack([v, np.array(extra_v, dtype=np.float32)]))
+            n = np.ascontiguousarray(np.vstack([n, np.array(extra_n, dtype=np.float32)]))
+            uv = np.ascontiguousarray(np.vstack([uv, np.array(extra_uv, dtype=np.float32)]))
+        if extra_t:
+            ext_arr = np.array(extra_t, dtype=np.uint32)
+            t = np.ascontiguousarray(np.vstack([kept_tris, ext_arr])) if len(kept_tris) > 0 else np.ascontiguousarray(ext_arr)
+        else:
+            t = np.ascontiguousarray(kept_tris)
+
+    if len(t) == 0:
+        t = wood_sm.tris.astype(np.uint32, copy=True)
+
+    # 3. Compact to referenced vertices
+    uniq, inv = np.unique(t, return_inverse=True)
     sv = np.ascontiguousarray(v[uniq], dtype=np.float32)
     sn = np.ascontiguousarray(n[uniq], dtype=np.float32)
     suv = np.ascontiguousarray(uv[uniq], dtype=np.float32)
     st = np.ascontiguousarray(inv.reshape(-1, 3), dtype=np.uint32)
 
-    # Cap snapped top with a splintered fracture cone if broken below 90%
+    # 4. Connected-component filter: drop severed floating branch fragments AND
+    #    tiny disconnected fine-twig confetti (which starve QEM and leave floating beads)
+    if len(st) > 1 and len(sv) > 3:
+        parent = list(range(len(sv)))
+
+        def find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for a, b, c in st:
+            ia, ib, ic = int(a), int(b), int(c)
+            ra, rb, rc = find(ia), find(ib), find(ic)
+            if ra != rb:
+                parent[rb] = ra
+            if ra != rc:
+                parent[rc] = ra
+
+        comp_tris: Dict[int, int] = {}
+        for tri in st:
+            r = find(int(tri[0]))
+            comp_tris[r] = comp_tris.get(r, 0) + 1
+        largest_root = max(comp_tris, key=comp_tris.get)
+
+        core_r_thresh = max(0.85, 1.8 * base_trunk_r)
+        sv_r = np.sqrt(sv[:, 0] ** 2 + sv[:, 2] ** 2)
+        is_core = (sv_r <= core_r_thresh) | (sv[:, 1] <= (ymin + 0.15 * h))
+        core_roots = {find(int(i)) for i in np.nonzero(is_core)[0]}
+        keep_roots = {r for r in core_roots if comp_tris.get(r, 0) >= 40}
+        keep_roots.add(largest_root)
+
+        keep_comp = np.array([find(int(tri[0])) in keep_roots for tri in st], dtype=bool)
+        if np.any(keep_comp) and not np.all(keep_comp):
+            st = st[keep_comp]
+            uniq2, inv2 = np.unique(st, return_inverse=True)
+            sv = np.ascontiguousarray(sv[uniq2], dtype=np.float32)
+            sn = np.ascontiguousarray(sn[uniq2], dtype=np.float32)
+            suv = np.ascontiguousarray(suv[uniq2], dtype=np.float32)
+            st = np.ascontiguousarray(inv2.reshape(-1, 3), dtype=np.uint32)
+
+    # 5. Watertight, outward-facing (CCW) fracture cap seated directly onto the clipped rim
     if snap_frac < 0.90 and len(sv) > 10:
-        top_band = sv[:, 1] >= (snap_y - 0.06 * h)
-        if np.count_nonzero(top_band) >= 4:
-            tv = sv[top_band]
-            cx, cz = float(np.median(tv[:, 0])), float(np.median(tv[:, 2]))
-            rad = float(np.clip(np.percentile(np.sqrt((tv[:, 0] - cx) ** 2 + (tv[:, 2] - cz) ** 2), 75), 0.04, 0.45))
-            n_ring = 10
-            ring_ang = np.linspace(0.0, 2.0 * math.pi, n_ring, endpoint=False)
-            base_idx = len(sv)
-            cap_v = []
-            cap_n = []
-            cap_uv = []
-            # Ring vertices
-            for k, a in enumerate(ring_ang):
-                rr = rad * (0.85 + 0.25 * rng.random())
-                yy = snap_y + 0.025 * h * (0.6 * math.sin(3.0 * a + seed) + 0.4 * math.cos(5.0 * a))
-                cap_v.append([cx + rr * math.cos(a), yy, cz + rr * math.sin(a)])
-                cap_n.append([math.cos(a) * 0.4, 0.9, math.sin(a) * 0.4])
-                cap_uv.append([k / n_ring, 0.5])
-            # Splinter apex (scale proportionally on short DC4/DC5 stumps)
-            apex_y = snap_y + min(0.05 * h, 0.22 * max(0.5, snap_y - ymin))
-            cap_v.append([cx, apex_y, cz])
-            cap_n.append([0.0, 1.0, 0.0])
-            cap_uv.append([0.5, 0.8])
-            cap_t = []
-            apex_idx = base_idx + n_ring
-            for k in range(n_ring):
-                cap_t.append([base_idx + k, base_idx + (k + 1) % n_ring, apex_idx])
-            sv = np.ascontiguousarray(np.vstack([sv, np.array(cap_v, dtype=np.float32)]))
-            sn = np.ascontiguousarray(np.vstack([sn, np.array(cap_n, dtype=np.float32)]))
-            suv = np.ascontiguousarray(np.vstack([suv, np.array(cap_uv, dtype=np.float32)]))
-            st = np.ascontiguousarray(np.vstack([st, np.array(cap_t, dtype=np.uint32)]))
+        ang_sv = np.arctan2(sv[:, 2] - cz, sv[:, 0] - cx)
+        y_cut_sv = snap_y + jagged_amp * (0.6 * np.sin(3.0 * ang_sv + seed) + 0.4 * np.cos(5.0 * ang_sv - seed * 0.7))
+        f_sv = sv[:, 1] - y_cut_sv
+        d_axis = np.sqrt((sv[:, 0] - cx) ** 2 + (sv[:, 2] - cz) ** 2)
+        rim_mask = (np.abs(f_sv) < 0.06) & (d_axis <= max(0.65, 2.2 * est_r))
+        if np.count_nonzero(rim_mask) >= 4:
+            rv = sv[rim_mask]
+            r_cx = float(np.median(rv[:, 0]))
+            r_cz = float(np.median(rv[:, 2]))
+            r_rad_all = np.sqrt((rv[:, 0] - r_cx) ** 2 + (rv[:, 2] - r_cz) ** 2)
+            rad_med = float(np.clip(np.median(r_rad_all), 0.06, 0.75))
+            r_ang_all = np.arctan2(rv[:, 2] - r_cz, rv[:, 0] - r_cx)
+            r_u = float(np.median(suv[rim_mask, 0]))
+            r_v = float(np.median(suv[rim_mask, 1]))
+        else:
+            r_cx, r_cz = cx, cz
+            rad_med = float(np.clip(est_r, 0.06, 0.75))
+            r_rad_all = np.empty(0, dtype=np.float32)
+            r_ang_all = np.empty(0, dtype=np.float32)
+            rv = np.empty((0, 3), dtype=np.float32)
+            r_u, r_v = 0.5, 0.5
+
+        n_ring = 16
+        sector_w = (2.0 * math.pi) / n_ring
+        ring_r = []
+        ring_y = []
+        ring_a = []
+        for k in range(n_ring):
+            ak = -math.pi + (k + 0.5) * sector_w
+            ring_a.append(ak)
+            if len(rv) >= 4:
+                da = np.abs(np.arctan2(np.sin(r_ang_all - ak), np.cos(r_ang_all - ak)))
+                sec = da <= (sector_w * 0.75)
+                if np.any(sec):
+                    rk = float(np.clip(np.percentile(r_rad_all[sec], 65), rad_med * 0.65, rad_med * 1.35))
+                    yk = float(np.median(rv[sec, 1]))
+                else:
+                    rk = rad_med
+                    yk = cut_height(r_cx + rk * math.cos(ak), r_cz + rk * math.sin(ak))
+            else:
+                rk = rad_med
+                yk = cut_height(r_cx + rk * math.cos(ak), r_cz + rk * math.sin(ak))
+            ring_r.append(rk)
+            ring_y.append(yk)
+
+        # Build closed 2-ring collar + splinter apex with CCW outward winding
+        base_idx = len(sv)
+        cap_v: List[List[float]] = []
+        cap_n: List[List[float]] = []
+        cap_uv: List[List[float]] = []
+        cap_t: List[List[int]] = []
+
+        collar_drop = 0.12 * rad_med
+        for k in range(n_ring):
+            ak = ring_a[k]
+            ca, sa = math.cos(ak), math.sin(ak)
+            rk = ring_r[k]
+            yk = ring_y[k]
+            # Lower collar vertex (tucked inside clipped trunk rim)
+            cap_v.append([r_cx + rk * 0.94 * ca, yk - collar_drop, r_cz + rk * 0.94 * sa])
+            cap_n.append([ca * 0.92, 0.39, sa * 0.92])
+            cap_uv.append([r_u + (k / n_ring - 0.5) * 0.25, r_v])
+            # Upper rim vertex (just meeting clipped rim)
+            cap_v.append([r_cx + rk * 1.01 * ca, yk, r_cz + rk * 1.01 * sa])
+            cap_n.append([ca * 0.65, 0.76, sa * 0.65])
+            cap_uv.append([r_u + (k / n_ring - 0.5) * 0.25, r_v + 0.05])
+
+        apex_y = float(np.median(ring_y)) + 0.25 * rad_med * (0.85 + 0.3 * rng.random())
+        apex_idx = base_idx + 2 * n_ring
+        cap_v.append([r_cx, apex_y, r_cz])
+        cap_n.append([0.0, 0.98, 0.20])
+        cap_uv.append([r_u, r_v + 0.10])
+
+        for k in range(n_ring):
+            k1 = (k + 1) % n_ring
+            bot_k = base_idx + 2 * k
+            top_k = bot_k + 1
+            bot_k1 = base_idx + 2 * k1
+            top_k1 = bot_k1 + 1
+            # Outward-facing CCW collar quads (normal = +cos(a), 0, +sin(a))
+            cap_t.append([bot_k, top_k, top_k1])
+            cap_t.append([bot_k, top_k1, bot_k1])
+            # Outward-facing CCW apex fan (normal = +dy*cos(a), +r, +dy*sin(a))
+            cap_t.append([top_k, apex_idx, top_k1])
+
+        sv = np.ascontiguousarray(np.vstack([sv, np.array(cap_v, dtype=np.float32)]))
+        sn = np.ascontiguousarray(np.vstack([sn, np.array(cap_n, dtype=np.float32)]))
+        suv = np.ascontiguousarray(np.vstack([suv, np.array(cap_uv, dtype=np.float32)]))
+        st = np.ascontiguousarray(np.vstack([st, np.array(cap_t, dtype=np.uint32)]))
 
     # Ground base at Y = 0
     sv[:, 1] -= float(sv[:, 1].min())
@@ -672,7 +872,7 @@ def build_lying_log_mesh(length: float, butt_radius: float, decay_class: int,
         r = butt_radius * ((1.0 - t) + t * taper_end) * flare
         cz = bow_z * math.sin(math.pi * t)
         # Center Y so bottom of log rests cleanly on Y = 0
-        cy = r * squash_y * (0.95 if decay_class <= 3 else 0.78)
+        cy = r * squash_y * (1.0 if decay_class <= 3 else 0.90)
         for j, th in enumerate(thetas):
             # Organic bark fluting / decay unevenness
             bump = 1.0 + 0.05 * math.sin(4.0 * th + 6.0 * t + seed) + 0.03 * math.cos(7.0 * th - 10.0 * t)
@@ -710,9 +910,9 @@ def build_lying_log_mesh(length: float, butt_radius: float, decay_class: int,
             a = ring_row * stride + j
             b = ring_row * stride + j + 1
             if nx_dir < 0:
-                tris.append([c_idx, b, a])
-            else:
                 tris.append([c_idx, a, b])
+            else:
+                tris.append([c_idx, b, a])
 
     add_cap(0, -1.0, 0.0, butt_radius * squash_y, 0.0)
     add_cap(n_len - 1, 1.0, length, butt_radius * taper_end * squash_y, 0.0)
@@ -2119,8 +2319,8 @@ def bake_all(species_dir: Path, output_path: Path, preview_dir: Optional[Path],
             h_snag = float(max(0.5, aabb_max[1] - aabb_min[1]))
             r_snag = float(np.percentile(np.sqrt(raw_snag.verts[:, 0] ** 2 + raw_snag.verts[:, 2] ** 2), 95))
 
-            lod0 = [decimate_wood(lib, raw_snag, 9000 if h_snag >= 6.0 else 3000)]
-            lod1 = [decimate_wood(lib, raw_snag, 1200 if h_snag >= 6.0 else 500)]
+            lod0 = [decimate_wood(lib, raw_snag, 14000 if h_snag >= 6.0 else 3000)]
+            lod1 = [decimate_wood(lib, raw_snag, 2200 if h_snag >= 6.0 else 500)]
             lod2 = [decimate_wood(lib, raw_snag, 120 if h_snag >= 6.0 else 64)]
 
             all_v = np.vstack([s.verts for lst in (lod0, lod1, lod2) for s in lst if len(s.verts) > 0])

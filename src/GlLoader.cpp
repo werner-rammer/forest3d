@@ -126,6 +126,7 @@ bool GlApi::load(GlGetProcAddressFn getProc, const char** outError) {
     ok = ok && loadFn(getProc, "glUniform1f", uniform1f, outError);
     ok = ok && loadFn(getProc, "glUniform1i", uniform1i, outError);
     ok = ok && loadFn(getProc, "glUniform1ui", uniform1ui, outError);
+    ok = ok && loadFn(getProc, "glUniform1uiv", uniform1uiv, outError);
     ok = ok && loadFn(getProc, "glUniform2f", uniform2f, outError);
     ok = ok && loadFn(getProc, "glUniform2i", uniform2i, outError);
     ok = ok && loadFn(getProc, "glUniform3f", uniform3f, outError);

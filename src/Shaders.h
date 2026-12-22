@@ -24,6 +24,7 @@ static constexpr const char* kCommonGlsl = R"GLSL(
 #define TREE_FLAG_CONFORM_TERRAIN  (1u << 9)
 #define TREE_FLAG_SELECTED         (1u << 10)
 #define TREE_FLAG_TINT_SHIFT       11u
+#define TREE_FLAG_TINT_MASK        0xF800u
 
 #define PROTO_OPEN_CANOPY          (1u << 0)
 #define PROTO_CONIFER              (1u << 1)
@@ -237,7 +238,7 @@ vec3 applyAerialFog(vec3 color,
     return mix(color, fogSky, fogFactor);
 }
 
-// Apply species/autumn/deadwood/beetle/decay/variation tint to linear albedo
+// Apply species/autumn/deadwood/beetle/decay/variation/palette tint to linear albedo
 vec3 applyTreeTint(vec3 albedo,
                    vec3 autumnRgb,
                    uint protoMetaY,
@@ -245,7 +246,12 @@ vec3 applyTreeTint(vec3 albedo,
                    float aux01,
                    bool isFoliage,
                    bool isTintable,
-                   float seasonDay) {
+                   float seasonDay,
+                   vec4 paletteTint,
+                   float tintStrength,
+                   float tintFoliageWeight,
+                   float tintWoodWeight,
+                   bool dimUnselected) {
     uint lifeState   = instFlags & TREE_FLAG_STATE_MASK;
     uint decayClass  = (instFlags & TREE_FLAG_DECAY_MASK) >> TREE_FLAG_DECAY_SHIFT;
     uint deathReason = (instFlags & TREE_FLAG_REASON_MASK) >> TREE_FLAG_REASON_SHIFT;
@@ -283,9 +289,22 @@ vec3 applyTreeTint(vec3 albedo,
         }
     }
 
-    // Picking / UI selection highlight
+    // Per-instance 32-slot GPU color over-tinting (species display color or expression ramp)
+    uint tintId = (instFlags & TREE_FLAG_TINT_MASK) >> TREE_FLAG_TINT_SHIFT;
+    if (tintId > 0u && tintStrength > 0.001 && paletteTint.a > 0.001) {
+        float w = isFoliage ? tintFoliageWeight : tintWoodWeight;
+        float eff = clamp(tintStrength * w * paletteTint.a, 0.0, 1.0);
+        float luma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+        float shadeFactor = clamp(luma * 4.2 + 0.22, 0.22, 1.45);
+        albedo = mix(albedo, paletteTint.rgb * shadeFactor, eff);
+    }
+
+    // Picking / UI selection highlight (with optional dimming of non-matching trees)
     if ((instFlags & TREE_FLAG_SELECTED) != 0u) {
         albedo = mix(albedo, vec3(1.0, 0.78, 0.18), 0.45);
+    } else if (dimUnselected) {
+        float dl = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+        albedo = mix(albedo, vec3(dl) * 0.42, 0.75);
     }
     return albedo;
 }
@@ -310,7 +329,7 @@ void computeInstanceBasis(vec3 worldPos,
 
     if (cat == CAT_DEAD_LYING) {
         float sx = clamp(heightM / nomH, 0.25, 3.5);
-        float sr = clamp(radiusM / nomR, 0.40, 2.8);
+        float sr = clamp(radiusM / nomR, 0.40, 4.5);
         scale = vec3(sx, sr, sr);
         vec3 fwd = vec3(cy, 0.0, sy);
         if ((instFlags & TREE_FLAG_CONFORM_TERRAIN) != 0u) {
@@ -327,7 +346,9 @@ void computeInstanceBasis(vec3 worldPos,
         float sY = clamp(heightM / nomH, 0.12, 4.0);
         float sXZ = sY;
         if (cat == CAT_DEAD_STANDING) {
-            sXZ = clamp(radiusM / nomR, 0.72 * sY, 1.28 * sY);
+            if (radiusM > 0.05) {
+                sXZ = clamp(radiusM / nomR, 0.75 * sY, 1.20 * sY);
+            }
         } else if (cat == CAT_UNDERSTORY) {
             sXZ = clamp(radiusM / nomR, 0.45, 3.0);
         } else if (radiusM > 0.05) {
@@ -394,6 +415,8 @@ uniform vec2  uWorldSize;      // (worldWidth, worldDepth)
 uniform vec4  uPatchRect;      // xy = patch world origin (x, z), zw = patch world size (w, d)
 uniform float uSkirtDepth;
 
+invariant gl_Position;
+
 out vec3  vWorldPos;
 out vec2  vWorldUV;
 out float vViewDepth;
@@ -421,12 +444,14 @@ in float vViewDepth;
 layout(binding = 7)  uniform sampler2D uHeightTex;
 layout(binding = 8)  uniform sampler2DArrayShadow uCsmTex;
 layout(binding = 10) uniform usampler2D uUnderstoryTex;
+layout(binding = 11) uniform usampler2D uSaplingTex;
 layout(binding = 12) uniform sampler2D uGrassTex;
 layout(binding = 13) uniform sampler2D uGrassDryTex;
 layout(binding = 14) uniform sampler2D uRockTex;
 layout(binding = 15) uniform sampler2D uRockNormalTex;
 layout(binding = 16) uniform sampler2D uOverlayTex;
 
+layout(std430, binding = 5) readonly buffer SpeciesBuf { GpuSpecies species[]; };
 layout(std430, binding = 6) readonly buffer PftBuf { GpuPft pfts[]; };
 
 uniform vec3  uCamPos;
@@ -436,6 +461,8 @@ uniform vec2  uElevRange;       // minElev, maxElev
 uniform float uFogDensity;
 uniform float uOverlayOpacity;
 uniform int   uHasUnderstory;
+uniform int   uHasSaplings;
+uniform float uSaplingDist;
 uniform int   uShadowsEnabled;
 uniform mat4  uCsmMat[3];
 uniform vec4  uCsmSplits;
@@ -445,6 +472,10 @@ uniform float uSunIntensity;
 uniform float uAmbientIntensity;
 uniform float uShadowStrength;
 uniform float uSkyTurbidity;
+uniform float uFoliageWarmth;
+uniform vec4  uTintPalette[32];
+uniform float uTintStrength;
+uniform uint  uSpeciesTintId[64];
 
 layout(location = 0) out vec4 outColor;
 layout(location = 1) out vec4 outNormalRough;
@@ -582,6 +613,106 @@ void main() {
         albedo *= mix(0.68, 1.04, lifSum);
     }
 
+    // Seamless far-field & small-regeneration canopy tinting from 2x2 m SaplingCellGPU grid.
+    // Small seedlings (< 0.25 m) never spawn 3D trees but tint gently at all distances;
+    // taller saplings (>= 0.25 m) blend smoothly into a textured regeneration carpet as 3D stems thin out.
+    float regenMatteW = 0.0;
+    if (uHasSaplings != 0) {
+        ivec2 sSz = textureSize(uSaplingTex, 0);
+        int stepPx = (vViewDepth > 600.0) ? 2 : 1;
+        vec2 gp = vWorldUV * vec2(sSz) - 0.5;
+        vec2 cellF = floor(gp / float(stepPx)) * float(stepPx);
+        ivec2 c0 = clamp(ivec2(cellF), ivec2(0), sSz - ivec2(1));
+        ivec2 c1 = clamp(c0 + ivec2(stepPx), ivec2(0), sSz - ivec2(1));
+        vec2 gf = clamp((gp - vec2(c0)) / float(stepPx), 0.0, 1.0);
+
+        float weights[4] = float[](
+            (1.0 - gf.x) * (1.0 - gf.y),
+            gf.x * (1.0 - gf.y),
+            (1.0 - gf.x) * gf.y,
+            gf.x * gf.y
+        );
+        ivec2 coords[4] = ivec2[](
+            ivec2(c0.x, c0.y),
+            ivec2(c1.x, c0.y),
+            ivec2(c0.x, c1.y),
+            ivec2(c1.x, c1.y)
+        );
+
+        float smallRaw = 0.0;
+        float tallRaw  = 0.0;
+        vec3  colSum   = vec3(0.0);
+        float colW     = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            uvec2 raw = texelFetch(uSaplingTex, coords[k], 0).rg;
+            if ((raw.x | raw.y) == 0u) continue;
+            uint sArr[4];
+            sArr[0] = raw.x & 0xFFFFu;
+            sArr[1] = (raw.x >> 16u) & 0xFFFFu;
+            sArr[2] = raw.y & 0xFFFFu;
+            sArr[3] = (raw.y >> 16u) & 0xFFFFu;
+            float w = weights[k];
+            for (int si = 0; si < 4; ++si) {
+                uint pk = sArr[si];
+                if (pk == 0u) continue;
+                uint sp1 = pk & 0x3Fu;
+                if (sp1 == 0u) continue;
+                float hM = float((pk >> 6u) & 0x7Fu) * 0.05;
+                if (hM <= 0.0) continue;
+                bool isDense = (pk >> 15u) != 0u;
+
+                float slotCov;
+                if (hM < 0.25) {
+                    slotCov = 0.18;
+                    smallRaw += slotCov * w;
+                } else {
+                    slotCov = mix(0.28, 0.62, clamp((hM - 0.25) / 2.5, 0.0, 1.0)) + (isDense ? 0.15 : 0.0);
+                    tallRaw += slotCov * w;
+                }
+
+                uint spIdx = sp1 - 1u;
+                uint spFlags = (spIdx < uint(species.length())) ? uint(species[spIdx].autumnTint.w) : 0u;
+                bool isConifer = (spFlags & PROTO_CONIFER) != 0u;
+                bool isDecid   = (spFlags & PROTO_DECIDUOUS) != 0u;
+                vec3 folCol = isConifer ? vec3(0.044, 0.098, 0.024) : vec3(0.072, 0.140, 0.030);
+                if (isDecid && autumnAmt > 0.001) {
+                    vec3 autRgb = (spIdx < uint(species.length())) ? species[spIdx].autumnTint.rgb : vec3(0.75, 0.42, 0.12);
+                    folCol = mix(folCol, autRgb * 0.72, autumnAmt * 0.85);
+                }
+                if (isDecid && winterOff > 0.001) {
+                    folCol = mix(folCol, vec3(0.11, 0.085, 0.060), winterOff * 0.78);
+                }
+                folCol = applyFoliageWarmth(folCol, uFoliageWarmth);
+
+                if (uTintStrength > 0.001 && spIdx < 64u) {
+                    uint tintId = uSpeciesTintId[spIdx] & 0x1Fu;
+                    if (tintId > 0u && tintId < 32u && uTintPalette[tintId].a > 0.001) {
+                        folCol = mix(folCol, uTintPalette[tintId].rgb * 0.55,
+                                     clamp(uTintStrength * uTintPalette[tintId].a, 0.0, 1.0));
+                    }
+                }
+                colSum += folCol * (slotCov * w);
+                colW   += slotCov * w;
+            }
+        }
+
+        if (colW > 1e-4) {
+            float smallCov = 1.0 - exp(-smallRaw);
+            float tallCov  = 1.0 - exp(-tallRaw * 1.15);
+            float clumpFine = vnoise(vWorldPos.xz * 0.48 + 7.1);
+            float clumpMed  = vnoise(vWorldPos.xz * 0.16 + 19.4);
+            float canopyShade = mix(0.66, 1.24, clumpFine * 0.55 + clumpMed * 0.45);
+            vec3 regenAlbedo = (colSum / colW) * canopyShade;
+
+            float smallBlend = clamp(smallCov, 0.0, 1.0) * mix(0.32, 0.58, clumpFine * 0.5 + 0.5);
+            float farRamp = smoothstep(160.0, max(uSaplingDist, 220.0), vViewDepth);
+            float tallBlend = clamp(tallCov, 0.0, 1.0) * mix(0.22, 0.86, farRamp);
+            float totalBlend = clamp(max(smallBlend, tallBlend), 0.0, 0.90);
+            albedo = mix(albedo, regenAlbedo, totalBlend);
+            regenMatteW = clamp(tallBlend, 0.0, 1.0);
+        }
+    }
+
     // Optional 2D GIS overlay draping
     if (uOverlayOpacity > 0.001) {
         vec4 ov = texture(uOverlayTex, vWorldUV);
@@ -598,7 +729,8 @@ void main() {
     vec3 color = albedo * (amb + sunCol * ndl * shadow);
 
     outColor = vec4(color, 1.0);
-    outNormalRough = vec4(N * 0.5 + 0.5, mix(0.92, 0.78, rockW));
+    float terrainRough = max(mix(0.92, 0.78, rockW), regenMatteW * 0.92);
+    outNormalRough = vec4(N * 0.5 + 0.5, terrainRough);
 }
 )GLSL";
 
@@ -693,6 +825,15 @@ uniform float uCellSize;
 uniform float uMaxDist;
 uniform float uScatterBoxR;
 uniform uint  uProtoCount;
+uniform vec4  uFrustumPlanes[6];
+uniform uint  uSpeciesTintId[64];
+
+bool scatterSphereInFrustum(vec3 c, float r) {
+    for (int i = 0; i < 6; ++i) {
+        if (dot(uFrustumPlanes[i].xyz, c) + uFrustumPlanes[i].w < -r) return false;
+    }
+    return true;
+}
 
 uint hashU(uint x) {
     x ^= x >> 16u;
@@ -787,46 +928,122 @@ void main() {
             emitScattered(vec3(wxz.x, wy - 0.02, wxz.y), nomH * hScale, rScale, protoId, seed, fl);
         }
     } else {
-        // SaplingCellGPU: 4 packed (species_id:6, height_5cm:7, aux:3) cohorts
+        // SaplingCellGPU: 4 packed (species_id:6, height_5cm:7, aux:3) Reineke stem slots
         uvec2 raw = texelFetch(uSaplingTex, cell, 0).rg;
+        if ((raw.x | raw.y) == 0u) return;
+
+        float wyCell = texture(uHeightTex, cellCenterXZ / max(uWorldSize, vec2(1.0))).r;
+        float dist3 = length(vec3(cellCenterXZ.x, wyCell, cellCenterXZ.y) - uCamPos);
+        if (dist3 > uMaxDist) return;
+        if (dist3 > 95.0 && !scatterSphereInFrustum(vec3(cellCenterXZ.x, wyCell + 2.0, cellCenterXZ.y), uCellSize * 2.5 + 4.0)) return;
+
         uint sArr[4];
         sArr[0] = raw.x & 0xFFFFu;
         sArr[1] = (raw.x >> 16u) & 0xFFFFu;
         sArr[2] = raw.y & 0xFFFFu;
         sArr[3] = (raw.y >> 16u) & 0xFFFFu;
 
-        // Pick at most 1-2 saplings per cell within range using prototype lookup table
+        // Count 3D-eligible saplings (>= 0.25 m); small seedlings tint terrain only.
+        int n3d = 0;
+        for (int si = 0; si < 4; ++si) {
+            uint pk = sArr[si];
+            if (pk == 0u) continue;
+            uint sp1 = pk & 0x3Fu;
+            float hM = float((pk >> 6u) & 0x7Fu) * 0.05;
+            if (sp1 > 0u && hM >= 0.25) ++n3d;
+        }
+        if (n3d == 0) return;
+
+        const vec2 kQuadrants[4] = vec2[](
+            vec2(-0.25, -0.25),
+            vec2( 0.25, -0.25),
+            vec2(-0.25,  0.25),
+            vec2( 0.25,  0.25)
+        );
+        float thinComp = (n3d > 1) ? mix(1.0, 1.32, smoothstep(150.0, 320.0, dist3)) : 1.0;
+        float farComp  = mix(1.0, 1.35, smoothstep(260.0, uMaxDist, dist3));
+        uint qRot = baseSeed & 3u;
+
+        uint lastSpTarget = 0xFFFFFFFFu;
+        uint lastH5 = 0xFFFFFFFFu;
+        uint lastProto = 0xFFFFFFFFu;
+
         for (int si = 0; si < 4; ++si) {
             uint pk = sArr[si];
             if (pk == 0u) continue;
             uint sp1 = pk & 0x3Fu;
             if (sp1 == 0u) continue;
-            float hM = float((pk >> 6u) & 0x7Fu) * 0.05;
+            uint h5 = (pk >> 6u) & 0x7Fu;
+            float hM = float(h5) * 0.05;
             if (hM < 0.25) continue;
 
             uint seed = hashU(baseSeed ^ uint(si * 1597334677u));
-            float dist = sqrt(d2);
-            if (dist > 70.0 && hashF(seed) > 0.35) continue;
+            float dMin, dMax, bandW;
+            if (si == 0) {
+                dMin = 360.0; dMax = uMaxDist; bandW = 60.0;
+            } else if (si == 1) {
+                dMin = 210.0; dMax = 340.0; bandW = 55.0;
+            } else if (si == 2) {
+                dMin = 170.0; dMax = 280.0; bandW = 50.0;
+            } else {
+                dMin = 140.0; dMax = 230.0; bandW = 45.0;
+            }
+            float dEnd = mix(min(dMin + bandW, dMax), dMax, hashF(seed));
+            float dStart = max(dMin, dEnd - bandW);
+            if (dist3 >= dEnd) continue;
+            float appear = 1.0 - smoothstep(dStart, dEnd, dist3);
+            if (appear <= 0.01) continue;
 
-            // Find best matching sapling prototype for species (sp1 - 1) via simple scan (uProtoCount = 151)
             uint spTarget = sp1 - 1u;
             uint bestProto = 0xFFFFFFFFu;
-            float bestDiff = 1e9;
-            for (uint p = 0u; p < uProtoCount; ++p) {
-                if (protos[p].meta.x == spTarget && (protos[p].meta.y & 0xFFu) == CAT_SAPLING) {
-                    float diff = abs(protos[p].aabbMin.w - hM);
-                    if (diff < bestDiff) { bestDiff = diff; bestProto = p; }
+            if (spTarget == lastSpTarget && h5 == lastH5) {
+                bestProto = lastProto;
+            } else {
+                float bestDiff = 1e9;
+                // First prefer well-crowned sapling prototypes (avoid sparse twig-only models)
+                for (uint p = 0u; p < uProtoCount; ++p) {
+                    if (protos[p].meta.x == spTarget && (protos[p].meta.y & 0xFFu) == CAT_SAPLING) {
+                        float nomH = max(protos[p].aabbMin.w, 0.1);
+                        float crRatio = protos[p].aabbMax.w / nomH;
+                        if (crRatio < 0.24) continue;
+                        float diff = abs(nomH - hM);
+                        if (diff < bestDiff) { bestDiff = diff; bestProto = p; }
+                    }
                 }
+                if (bestProto == 0xFFFFFFFFu) {
+                    for (uint p = 0u; p < uProtoCount; ++p) {
+                        if (protos[p].meta.x == spTarget && (protos[p].meta.y & 0xFFu) == CAT_SAPLING) {
+                            float diff = abs(protos[p].aabbMin.w - hM);
+                            if (diff < bestDiff) { bestDiff = diff; bestProto = p; }
+                        }
+                    }
+                }
+                lastSpTarget = spTarget;
+                lastH5 = h5;
+                lastProto = bestProto;
             }
             if (bestProto == 0xFFFFFFFFu) continue;
 
-            vec2 jit = (vec2(hashF(seed + 1u), hashF(seed + 2u)) - 0.5) * uCellSize * 0.80;
+            vec2 jit;
+            if (n3d == 1) {
+                jit = (vec2(hashF(seed + 1u), hashF(seed + 2u)) - 0.5) * uCellSize * 0.76;
+            } else {
+                uint qIdx = (uint(si) + qRot) & 3u;
+                vec2 fine = (vec2(hashF(seed + 1u), hashF(seed + 2u)) - 0.5) * uCellSize * 0.32;
+                jit = kQuadrants[qIdx] * uCellSize + fine;
+            }
             vec2 wxz = cellCenterXZ + jit;
             if (wxz.x < 0.0 || wxz.y < 0.0 || wxz.x > uWorldSize.x || wxz.y > uWorldSize.y) continue;
             float wy = texture(uHeightTex, wxz / max(uWorldSize, vec2(1.0))).r;
-            float rM = protos[bestProto].aabbMax.w * (hM / max(protos[bestProto].aabbMin.w, 0.2));
-            emitScattered(vec3(wxz.x, wy - 0.03, wxz.y), hM, rM, bestProto, seed, 0u);
-            break;  // 1 representative sapling per 2x2m cell keeps scatter dense yet fast
+            float hDraw = (si == 0)
+                ? clamp(hM * mix(0.95, 1.05, hashF(seed + 3u)), 0.30, 4.2)
+                : clamp(hM * mix(0.86, 1.10, hashF(seed + 3u)), 0.30, 4.2);
+            float smallBush = mix(1.38, 1.0, smoothstep(0.25, 1.05, hDraw));
+            float rM = protos[bestProto].aabbMax.w * (hDraw / max(protos[bestProto].aabbMin.w, 0.2)) * smallBush * thinComp * farComp;
+            uint tintId = (spTarget < 64u) ? (uSpeciesTintId[spTarget] & 0x1Fu) : 0u;
+            uint fade6 = uint(clamp(round(appear * 63.0), 1.0, 63.0));
+            uint sapFlags = (tintId << TREE_FLAG_TINT_SHIFT) | (fade6 << 2u);
+            emitScattered(vec3(wxz.x, wy - 0.03, wxz.y), hDraw, rM, bestProto, seed, sapFlags);
         }
     }
 }
@@ -863,7 +1080,10 @@ uniform uint  uSaplingScatterBase;
 uniform float uLodBias;
 uniform int   uForceLod;         // -1 = auto, 0..3 = force
 uniform int   uEnableHiZ;
-uniform int   uEnableDeadwood;
+uniform int   uEnableTrees;
+uniform int   uEnableSaplings;
+uniform int   uEnableDeadStanding;
+uniform int   uEnableDeadLying;
 uniform int   uEnableUnderstory;
 uniform float uSeasonDay;
 uniform ivec2 uHiZSize;
@@ -964,7 +1184,10 @@ void main() {
 
     GpuPrototype proto = protos[modelId];
     uint cat = proto.meta.y & 0xFFu;
-    if (uEnableDeadwood == 0 && (cat == CAT_DEAD_STANDING || cat == CAT_DEAD_LYING)) return;
+    if (uEnableTrees == 0 && cat == CAT_TREE) return;
+    if (uEnableSaplings == 0 && cat == CAT_SAPLING) return;
+    if (uEnableDeadStanding == 0 && cat == CAT_DEAD_STANDING) return;
+    if (uEnableDeadLying == 0 && cat == CAT_DEAD_LYING) return;
     if (uEnableUnderstory == 0 && cat == CAT_UNDERSTORY) return;
 
     vec3 wp = decodeInstanceWorldPos(idx, qPos);
@@ -984,16 +1207,19 @@ void main() {
 
     float dist = length(sphC - uCamPos);
     vec4 lodDist = proto.lodDistances * max(uLodBias, 0.25);
+    if (cat == CAT_SAPLING) {
+        lodDist.w = max(lodDist.w, mix(340.0, 560.0, clamp(hM / 3.5, 0.0, 1.0)) * max(uLodBias, 0.5));
+    }
     if (uForceLod < 0 && dist > lodDist.w + sphR) return;
 
-    // Hi-Z ridge occlusion (skip on very close trees & low understory clumps sitting on terrain)
-    if (cat != CAT_UNDERSTORY && !(dist < 140.0 && sphR < 2.5) && dist > max(sphR * 3.0, 28.0) && isOccludedByHiZ(sphC, sphR * 1.05)) return;
+    // Hi-Z ridge occlusion (skip on very close trees, terrain-hugging saplings < 280 m, & low understory clumps)
+    if (cat != CAT_UNDERSTORY && !(cat == CAT_SAPLING && dist < 280.0) && !(dist < 140.0 && sphR < 2.5) && dist > max(sphR * 3.0, 28.0) && isOccludedByHiZ(sphC, sphR * 1.05)) return;
 
     // LOD selection with 18% dithered crossfade overlap zone
     bool hasImp = ((proto.meta.y >> 16u) & PROTO_HAS_IMPOSTOR) != 0u;
     if (cat == CAT_DEAD_LYING) {
         hasImp = false;
-        lodDist.w = min(lodDist.w, 260.0);
+        lodDist.w = min(lodDist.w, 380.0);
     }
     uint lod0 = 0u;
     uint lod1 = 0u;
@@ -1035,16 +1261,29 @@ void main() {
         }
     }
 
-    // Sub-pixel far-impostor culling
+    // Smooth sub-pixel far-impostor fade-out (avoid hard pop)
     if (uForceLod < 0 && lod0 == 3u && !dual) {
         float pxDiam = (2.0 * sphR / max(dist, 1.0)) * uProjScaleY;
-        if (pxDiam < 1.25) return;
+        if (pxDiam < 0.75) return;
+        fade0 *= smoothstep(0.75, 2.0, pxDiam);
     }
 
-    // Distance fade-out near maxCull for understory/shallow-cull assets
-    if (uForceLod < 0 && lod0 == 2u && !hasImp) {
-        fade0 *= 1.0 - smoothstep(lodDist.w * 0.78, lodDist.w, dist);
+    // Distance fade-out near maxCull for understory/shallow-cull assets and saplings
+    if (uForceLod < 0 && ((lod0 == 2u && !hasImp) || cat == CAT_SAPLING)) {
+        float distFade = 1.0 - smoothstep(lodDist.w * 0.78, lodDist.w, dist);
+        fade0 *= distFade;
+        if (dual) fade1 *= distFade;
     }
+
+    // Smooth per-stem fade carried from kScatterGridCS in bits 2..7 of living sapling flags
+    if (cat == CAT_SAPLING && idx >= uSaplingScatterBase) {
+        uint fade6 = (flags >> 2u) & 0x3Fu;
+        float scatFade = (fade6 > 0u) ? (float(fade6) / 63.0) : 1.0;
+        fade0 *= scatFade;
+        if (dual) fade1 *= scatFade;
+    }
+
+    if (fade0 <= 0.005 && (!dual || fade1 <= 0.005)) return;
 
     atomicAdd(protoLodCount[modelId * 4u + lod0], 1u);
     if (dual) atomicAdd(protoLodCount[modelId * 4u + lod1], 1u);
@@ -1329,8 +1568,10 @@ void main() {
     vec3 sp = lp * scale;
     vec3 wp = wpBase + axX * sp.x + axY * sp.y + axZ * sp.z;
 
-    // Gentle multi-frequency wind sway (synchronized wood+foliage main sway, tiny leaf-only flutter)
-    if (uWindStrength > 0.001 && aWindWeight > 0.005) {
+    // Gentle multi-frequency wind sway (skip deadwood; synchronized wood+foliage main sway, tiny leaf-only flutter)
+    uint protoCat = proto.meta.y & 0xFFu;
+    if (protoCat != CAT_DEAD_STANDING && protoCat != CAT_DEAD_LYING &&
+        uWindStrength > 0.001 && aWindWeight > 0.005) {
         float phase = wpBase.x * 0.13 + wpBase.z * 0.17 + aux * 6.2831;
         float swayX = sin(uTimeSec * 1.15 + phase) * 0.65 + sin(uTimeSec * 2.3 + phase * 1.7) * 0.35;
         float swayZ = cos(uTimeSec * 0.92 + phase * 1.3) * 0.60;
@@ -1405,6 +1646,11 @@ uniform float uAmbientIntensity;
 uniform float uShadowStrength;
 uniform float uSkyTurbidity;
 uniform float uFoliageWarmth;
+uniform vec4  uTintPalette[32];
+uniform float uTintStrength;
+uniform float uTintFoliageWeight;
+uniform float uTintWoodWeight;
+uniform int   uDimUnselected;
 
 layout(location = 0) out vec4 outColor;
 layout(location = 1) out vec4 outNormalRough;
@@ -1444,9 +1690,14 @@ void main() {
         alpha *= smoothstep(0.18, 0.46, viewFacing);
     }
     if (uIsAlphaPass != 0 && mat.params.x > 0.0) {
+        uint protoCat = protos[vProtoId].meta.y & 0xFFu;
         float cutoffScale = isCrownSlice
             ? 0.80
-            : (isFol ? mix(0.62, 0.28, smoothstep(25.0, 140.0, vViewDepth)) : 1.0);
+            : (isFol
+                ? ((protoCat == CAT_SAPLING)
+                    ? mix(0.46, 0.24, smoothstep(15.0, 110.0, vViewDepth))
+                    : mix(0.62, 0.28, smoothstep(25.0, 140.0, vViewDepth)))
+                : 1.0);
         float effCutoff = mat.params.x * cutoffScale;
         if (alpha < effCutoff) {
             discard;
@@ -1461,7 +1712,10 @@ void main() {
     uint spId = proto.meta.x;
     vec3 autumnRgb = (spId < uint(species.length())) ? species[spId].autumnTint.rgb : vec3(0.75, 0.42, 0.12);
     bool isTint = (matFlags & MAT_TINTABLE) != 0u;
-    albedo = applyTreeTint(albedo, autumnRgb, proto.meta.y, vInstFlags, vAux01, isFol, isTint, uSeasonDay);
+    uint tintId = (vInstFlags & TREE_FLAG_TINT_MASK) >> TREE_FLAG_TINT_SHIFT;
+    vec4 palTint = (tintId > 0u && tintId < 32u) ? uTintPalette[tintId] : vec4(0.0);
+    albedo = applyTreeTint(albedo, autumnRgb, proto.meta.y, vInstFlags, vAux01, isFol, isTint, uSeasonDay,
+                           palTint, uTintStrength, uTintFoliageWeight, uTintWoodWeight, uDimUnselected != 0);
     if (isFol) {
         albedo = applyFoliageWarmth(albedo, uFoliageWarmth);
     }
@@ -1536,6 +1790,7 @@ uniform int  uDrawIdOffset;
 
 out vec2 vUV;
 flat out uint vMatId;
+flat out uint vFadeMeta;
 
 uint findTile(uint idx) {
     uint lo = 0u, hi = uTileCount;
@@ -1562,7 +1817,8 @@ void main() {
     uint submeshIdx = uint(uDrawIdOffset + gl_DrawIDARB);
     GpuSubmesh sm = submeshes[submeshIdx];
     GpuPrototype proto = protos[sm.info.y];
-    uint instIdx = visInst[uint(gl_BaseInstanceARB + gl_InstanceID)].x;
+    uvec2 vi = visInst[uint(gl_BaseInstanceARB + gl_InstanceID)];
+    uint instIdx = vi.x;
 
     vec3 qPos;
     float hM, rM, yaw, aux;
@@ -1586,6 +1842,7 @@ void main() {
     gl_Position = uLightViewProj * vec4(wp, 1.0);
     vUV = mix(sm.uvBounds.xy, sm.uvBounds.zw, vec2(aUvU16) / 65535.0);
     vMatId = sm.info.x;
+    vFadeMeta = vi.y;
 }
 )GLSL";
 
@@ -1593,6 +1850,7 @@ static constexpr const char* kShadowTreeFS = R"GLSL(
 #version 450 core
 in vec2 vUV;
 flat in uint vMatId;
+flat in uint vFadeMeta;
 
 layout(binding = 0) uniform sampler2DArray uMat1024Repeat;
 layout(binding = 1) uniform sampler2DArray uMat1024Clamp;
@@ -1601,6 +1859,16 @@ layout(std430, binding = 4) readonly buffer MatBuf { GpuMaterial mats[]; };
 uniform int uIsAlphaPass;
 
 void main() {
+    float fade01 = float(vFadeMeta & 0xFFu) / 255.0;
+    if (fade01 < 0.995) {
+        float d = ignDither(gl_FragCoord.xy);
+        bool isFadeOut = (vFadeMeta & 0x100u) != 0u;
+        if (isFadeOut) {
+            if (d < (1.0 - fade01)) discard;
+        } else {
+            if (d >= fade01) discard;
+        }
+    }
     if (uIsAlphaPass != 0) {
         GpuMaterial mat = mats[vMatId];
         if (mat.params.x > 0.0) {
@@ -1618,16 +1886,24 @@ static constexpr const char* kShadowTerrainVS = R"GLSL(
 #version 450 core
 layout(location = 0) in vec2 aGridUV;
 layout(location = 1) in float aSkirt;
+
 layout(binding = 7) uniform sampler2D uHeightTex;
+
 uniform mat4  uLightViewProj;
 uniform vec2  uWorldSize;
 uniform vec4  uPatchRect;
 uniform float uSkirtDepth;
 
+invariant gl_Position;
+
 void main() {
-    vec2 wxz = clamp(uPatchRect.xy + aGridUV * uPatchRect.zw, vec2(0.0), uWorldSize);
-    float h = texture(uHeightTex, wxz / max(uWorldSize, vec2(1.0))).r - aSkirt * uSkirtDepth;
-    gl_Position = uLightViewProj * vec4(wxz.x, h, wxz.y, 1.0);
+    vec2 wxz = uPatchRect.xy + aGridUV * uPatchRect.zw;
+    wxz = clamp(wxz, vec2(0.0), uWorldSize);
+    vec2 uv = wxz / max(uWorldSize, vec2(1.0));
+    float h = texture(uHeightTex, uv).r - aSkirt * uSkirtDepth;
+    vec3 wp = vec3(wxz.x, h, wxz.y);
+    vec4 clip = uLightViewProj * vec4(wp, 1.0);
+    gl_Position = clip;
 }
 )GLSL";
 
@@ -1784,6 +2060,11 @@ uniform float uAmbientIntensity;
 uniform float uShadowStrength;
 uniform float uSkyTurbidity;
 uniform float uFoliageWarmth;
+uniform vec4  uTintPalette[32];
+uniform float uTintStrength;
+uniform float uTintFoliageWeight;
+uniform float uTintWoodWeight;
+uniform int   uDimUnselected;
 
 layout(location = 0) out vec4 outColor;
 layout(location = 1) out vec4 outNormalRough;
@@ -2000,7 +2281,10 @@ void main() {
     vec3 autumnRgb = (spId < uint(species.length())) ? species[spId].autumnTint.rgb : vec3(0.75, 0.42, 0.12);
     uint cat = proto.meta.y & 0xFFu;
     bool isFol = (cat == CAT_TREE || cat == CAT_SAPLING || cat == CAT_UNDERSTORY);
-    albedo = applyTreeTint(albedo, autumnRgb, proto.meta.y, vInstFlags, vAux01, isFol, isFol, uSeasonDay);
+    uint tintId = (vInstFlags & TREE_FLAG_TINT_MASK) >> TREE_FLAG_TINT_SHIFT;
+    vec4 palTint = (tintId > 0u && tintId < 32u) ? uTintPalette[tintId] : vec4(0.0);
+    albedo = applyTreeTint(albedo, autumnRgb, proto.meta.y, vInstFlags, vAux01, isFol, isFol, uSeasonDay,
+                           palTint, uTintStrength, uTintFoliageWeight, uTintWoodWeight, uDimUnselected != 0);
     if (isFol) {
         albedo = applyFoliageWarmth(albedo, uFoliageWarmth);
     }

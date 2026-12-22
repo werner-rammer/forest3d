@@ -23,14 +23,14 @@ namespace forest3d {
 
 namespace {
 
-constexpr uint32_t kMaxScatterInstances = 240000u;
+constexpr uint32_t kMaxScatterInstances = 380000u;
 constexpr uint32_t kMinVisibleGeomCap   = 262144u;
 constexpr uint32_t kMinVisibleImpCap    = 524288u;
 constexpr int      kDefaultCsmSize      = 2048;
 constexpr int      kCsmCascades         = 3;
 constexpr float    kUnderstoryDist      = 120.0f;
-constexpr float    kSaplingDist         = 190.0f;
-constexpr float    kScatterBoxRadius    = 200.0f;  // 400 m cube -> ~6 mm quantization
+constexpr float    kSaplingDist         = 480.0f;
+constexpr float    kScatterBoxRadius    = 500.0f;  // 1032 m cube -> ~1.57 cm quantization
 
 float haltonSeq(int index, int base) noexcept {
     float f = 1.0f;
@@ -499,6 +499,15 @@ struct ForestRenderer::Impl {
     GLuint texSsao = 0, texSsaoBlur = 0;
     uint64_t vramRenderTargets = 0;
 
+    // Offscreen RGBA8 capture FBO (cached for screenshots & offline video export)
+    int    captureW = 0, captureH = 0;
+    GLuint fboCapture = 0;
+    GLuint texCapture = 0;
+
+    // 32-slot linear RGB tint palette + 64-entry sapling species tint table
+    std::array<glm::vec4, 32> tintPaletteLinear{};
+    std::array<uint32_t, 64>  saplingSpeciesTintIds{};
+
     // GPU timer queries (double-buffered for async interactive profiling)
     GLuint timerQueries[2][kTimerCount]{};
     int    queryFrame = 0;
@@ -845,7 +854,8 @@ struct ForestRenderer::Impl {
             const int pzCount = std::max(1, static_cast<int>(std::ceil(wd / targetPatch)));
             const float pw = ww / static_cast<float>(pxCount);
             const float pd = wd / static_cast<float>(pzCount);
-            gl.uniform1f(locSkirt, std::max(targetPatch * 0.08f, 6.0f));
+            // Uniform shadow grid has no T-junctions; skip skirts so steep slopes never cast seam shadows.
+            gl.uniform1f(locSkirt, 0.0f);
             for (int pz = 0; pz < pzCount; ++pz) {
                 for (int px = 0; px < pxCount; ++px) {
                     const float x0 = px * pw;
@@ -974,6 +984,17 @@ struct ForestRenderer::Impl {
         }
     }
 
+    void bindTintUniforms(GLuint prog) {
+        const GLint lPal = gl.getUniformLocation(prog, "uTintPalette");
+        if (lPal >= 0) {
+            gl.uniform4fv(lPal, 32, glm::value_ptr(tintPaletteLinear[0]));
+        }
+        gl.uniform1f(gl.getUniformLocation(prog, "uTintStrength"), std::clamp(settings.tint_strength, 0.0f, 1.0f));
+        gl.uniform1f(gl.getUniformLocation(prog, "uTintFoliageWeight"), std::clamp(settings.tint_foliage_weight, 0.0f, 2.0f));
+        gl.uniform1f(gl.getUniformLocation(prog, "uTintWoodWeight"), std::clamp(settings.tint_wood_weight, 0.0f, 2.0f));
+        gl.uniform1i(gl.getUniformLocation(prog, "uDimUnselected"), settings.highlight_dim_unselected ? 1 : 0);
+    }
+
     void bindCsmUniforms(GLuint prog, const glm::mat4 csmMat[3], const glm::vec4& csmSplits) {
         gl.uniformMatrix4fv(gl.getUniformLocation(prog, "uCsmMat"), 3, GL_FALSE, glm::value_ptr(csmMat[0]));
         gl.uniform4fv(gl.getUniformLocation(prog, "uCsmSplits"), 1, glm::value_ptr(csmSplits));
@@ -1082,6 +1103,9 @@ void ForestRenderer::shutdown() {
     if (m_impl->vaoTerrain) { gl.deleteVertexArrays(1, &m_impl->vaoTerrain); m_impl->vaoTerrain = 0; }
     if (m_impl->vaoEmpty) { gl.deleteVertexArrays(1, &m_impl->vaoEmpty); m_impl->vaoEmpty = 0; }
     if (m_impl->fboCsm) { gl.deleteFramebuffers(1, &m_impl->fboCsm); m_impl->fboCsm = 0; }
+    if (m_impl->fboCapture) { gl.deleteFramebuffers(1, &m_impl->fboCapture); m_impl->fboCapture = 0; }
+    delTex(m_impl->texCapture);
+    m_impl->captureW = m_impl->captureH = 0;
     delTex(m_impl->texCsm); delTex(m_impl->texHeight);
     delTex(m_impl->texGrass); delTex(m_impl->texGrassDry);
     delTex(m_impl->texRock); delTex(m_impl->texRockNormal);
@@ -1089,10 +1113,25 @@ void ForestRenderer::shutdown() {
 
     gl.deleteQueries(kTimerCount, m_impl->timerQueries[0]);
     gl.deleteQueries(kTimerCount, m_impl->timerQueries[1]);
+    m_impl->tileCount = 0;
+    m_impl->staticInstanceCount = 0;
+    m_impl->instanceCapacity = 0;
+    m_impl->visInstCapacity = 0;
+    m_impl->visImpCapacity = 0;
+    m_impl->vramInstances = 0;
+    m_impl->terrainTexW = m_impl->terrainTexH = 0;
+    m_impl->vramTerrain = 0;
+    m_impl->understoryW = m_impl->understoryH = 0;
+    m_impl->saplingW = m_impl->saplingH = 0;
+    m_impl->vramGrids = 0;
+    m_impl->queryFrame = 0;
+    m_impl->queryPrimed = false;
     m_impl->gl.loaded = false;
 }
 
 bool ForestRenderer::isInitialized() const noexcept { return m_impl->gl.loaded; }
+bool ForestRenderer::isAssetPackLoaded() const noexcept { return m_impl->protoCount > 0; }
+SpeciesMapper& ForestRenderer::speciesMapper() noexcept { return m_impl->mapper; }
 const SpeciesMapper& ForestRenderer::speciesMapper() const noexcept { return m_impl->mapper; }
 RenderSettings& ForestRenderer::settings() noexcept { return m_impl->settings; }
 const RenderSettings& ForestRenderer::settings() const noexcept { return m_impl->settings; }
@@ -1100,6 +1139,24 @@ void ForestRenderer::setForceLod(int lod) { m_impl->forceLod = lod; }
 int ForestRenderer::forceLod() const noexcept { return m_impl->forceLod; }
 const FrameStats& ForestRenderer::lastStats() const noexcept { return m_impl->stats; }
 const TerrainData& ForestRenderer::terrain() const noexcept { return m_impl->terrainData; }
+
+void ForestRenderer::setTintPalette(const std::array<uint32_t, 32>& rgba) {
+    m_impl->tintPaletteLinear[0] = glm::vec4(0.0f);
+    for (size_t i = 1; i < 32; ++i) {
+        const uint32_t c = rgba[i];
+        const float r = static_cast<float>((c >> 24u) & 0xFFu) / 255.0f;
+        const float g = static_cast<float>((c >> 16u) & 0xFFu) / 255.0f;
+        const float b = static_cast<float>((c >> 8u)  & 0xFFu) / 255.0f;
+        const float a = static_cast<float>( c         & 0xFFu) / 255.0f;
+        m_impl->tintPaletteLinear[i] = glm::vec4(srgbToLinear(r), srgbToLinear(g), srgbToLinear(b), a);
+    }
+}
+
+void ForestRenderer::setSaplingSpeciesTintIds(const std::array<uint8_t, 64>& tintIds) {
+    for (size_t i = 0; i < 64; ++i) {
+        m_impl->saplingSpeciesTintIds[i] = static_cast<uint32_t>(tintIds[i] & 0x1Fu);
+    }
+}
 
 void ForestRenderer::setTerrainTextureDir(const std::string& dirPath) {
     m_impl->terrainTexDir = dirPath;
@@ -1524,9 +1581,11 @@ void ForestRenderer::setSaplingGrid(const SaplingGridData& grid) {
     m_impl->stats.vramGridBytes = m_impl->vramGrids;
 }
 
-bool ForestRenderer::loadScene(const SceneData& scene, std::string* outError) {
-    m_impl->settings = scene.defaultSettings;
-    m_impl->forceLod = scene.hasFixedForceLod ? scene.forceLod : -1;
+bool ForestRenderer::loadScene(const SceneData& scene, std::string* outError, bool applyDefaultSettings) {
+    if (applyDefaultSettings) {
+        m_impl->settings = scene.defaultSettings;
+        m_impl->forceLod = scene.hasFixedForceLod ? scene.forceLod : -1;
+    }
     if (!setTerrain(scene.terrain, outError)) return false;
     setOverlay(scene.overlay);
     setUnderstoryGrid(scene.understory);
@@ -1604,9 +1663,10 @@ void ForestRenderer::Impl::renderFrameInternal(const CameraState& cam,
     bindSharedTextures();
 
     // -------------------------------------------------------------------------
-    // PASS 1: Clear HDR G-Buffer & Render Terrain (populates depth for Hi-Z)
+    // PASS 1: Clear HDR G-Buffer & Terrain Depth Pre-Pass (populates depth for Hi-Z)
+    // Shaded terrain is rendered in PASS 4.5 after CSM so terrain shadows match
+    // the current frame's trees and camera with zero 1-frame lag.
     // -------------------------------------------------------------------------
-    beginT(kTimerTerrain);
     gl.bindFramebuffer(GL_FRAMEBUFFER, fboHdr);
     glViewport(0, 0, viewportWidth, viewportHeight);
     const float clearCol[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -1618,30 +1678,15 @@ void ForestRenderer::Impl::renderFrameInternal(const CameraState& cam,
 
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
     glEnable(GL_CULL_FACE);
     glCullFace(GL_BACK);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
 
-    gl.useProgram(progTerrain);
-    gl.uniformMatrix4fv(gl.getUniformLocation(progTerrain, "uViewProj"), 1, GL_FALSE, glm::value_ptr(viewProj));
-    gl.uniform3fv(gl.getUniformLocation(progTerrain, "uCamPos"), 1, glm::value_ptr(camPos));
-    gl.uniform3fv(gl.getUniformLocation(progTerrain, "uSunDir"), 1, glm::value_ptr(sunDir));
-    gl.uniform2f(gl.getUniformLocation(progTerrain, "uElevRange"), terrainData.minElev, terrainData.maxElev);
-    gl.uniform1f(gl.getUniformLocation(progTerrain, "uFogDensity"), settings.fog_density);
-    gl.uniform1f(gl.getUniformLocation(progTerrain, "uOverlayOpacity"), overlayOpacity);
-    gl.uniform1i(gl.getUniformLocation(progTerrain, "uHasUnderstory"), (texUnderstoryGrid && settings.enable_understory) ? 1 : 0);
-    gl.uniform1i(gl.getUniformLocation(progTerrain, "uUseProceduralTex"), useProceduralTerrainTex ? 1 : 0);
-    gl.uniform1f(gl.getUniformLocation(progTerrain, "uSeasonDay"), settings.season_day_of_yr);
-    bindCsmUniforms(progTerrain, csmMat, csmSplits);
-    bindLightingUniforms(progTerrain, false);
-
-    gl.activeTexture(GL_TEXTURE0 + 12); glBindTexture(GL_TEXTURE_2D, texGrass);      gl.bindSampler(12, samplerRepeatAniso);
-    gl.activeTexture(GL_TEXTURE0 + 13); glBindTexture(GL_TEXTURE_2D, texGrassDry);   gl.bindSampler(13, samplerRepeatAniso);
-    gl.activeTexture(GL_TEXTURE0 + 14); glBindTexture(GL_TEXTURE_2D, texRock);       gl.bindSampler(14, samplerRepeatAniso);
-    gl.activeTexture(GL_TEXTURE0 + 15); glBindTexture(GL_TEXTURE_2D, texRockNormal); gl.bindSampler(15, samplerRepeatAniso);
-    gl.activeTexture(GL_TEXTURE0 + 16); glBindTexture(GL_TEXTURE_2D, texOverlay);    gl.bindSampler(16, samplerClampLinear);
-
-    stats.terrainPatches = drawTerrainPatches(progTerrain, frustum, true, camPos, true, fp.minTerrainPatchSize);
-    endT();
+    gl.useProgram(progShadowTerrain);
+    gl.uniformMatrix4fv(gl.getUniformLocation(progShadowTerrain, "uLightViewProj"), 1, GL_FALSE, glm::value_ptr(viewProj));
+    drawTerrainPatches(progShadowTerrain, frustum, true, camPos, true, fp.minTerrainPatchSize);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
     // -------------------------------------------------------------------------
     // PASS 2: Build Terrain Hi-Z Depth Pyramid (conservative max-depth)
@@ -1688,7 +1733,9 @@ void ForestRenderer::Impl::renderFrameInternal(const CameraState& cam,
         gl.bufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(sZero), sZero);
         gl.memoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
 
-        if (settings.enable_understory && (texUnderstoryGrid || texSaplingGrid)) {
+        const bool runUnderstory = settings.enable_understory && texUnderstoryGrid != 0;
+        const bool runSaplings   = settings.enable_saplings   && texSaplingGrid != 0;
+        if (runUnderstory || runSaplings) {
             gl.useProgram(progScatterGrid);
             gl.uniform1ui(gl.getUniformLocation(progScatterGrid, "uBaseScatterIdx"), staticInstanceCount);
             gl.uniform1ui(gl.getUniformLocation(progScatterGrid, "uMaxScatterCount"), kMaxScatterInstances);
@@ -1696,6 +1743,11 @@ void ForestRenderer::Impl::renderFrameInternal(const CameraState& cam,
             gl.uniform3fv(gl.getUniformLocation(progScatterGrid, "uCamPos"), 1, glm::value_ptr(camPos));
             gl.uniform1f(gl.getUniformLocation(progScatterGrid, "uScatterBoxR"), kScatterBoxRadius);
             gl.uniform1ui(gl.getUniformLocation(progScatterGrid, "uProtoCount"), protoCount);
+            gl.uniform4fv(gl.getUniformLocation(progScatterGrid, "uFrustumPlanes"), 6, glm::value_ptr(frustum[0]));
+            const GLint lSapTint = gl.getUniformLocation(progScatterGrid, "uSpeciesTintId");
+            if (lSapTint >= 0) {
+                gl.uniform1uiv(lSapTint, 64, saplingSpeciesTintIds.data());
+            }
 
             auto dispatchGrid = [&](int mode, int gw, int gh, float cs, float maxD) {
                 if (gw <= 0 || gh <= 0) return;
@@ -1714,17 +1766,17 @@ void ForestRenderer::Impl::renderFrameInternal(const CameraState& cam,
                 gl.uniform1f(gl.getUniformLocation(progScatterGrid, "uMaxDist"), std::min(maxD, kScatterBoxRadius));
                 gl.dispatchCompute((ex + 7) / 8, (ez + 7) / 8, 1);
             };
-            if (texUnderstoryGrid) {
+            if (runUnderstory) {
                 dispatchGrid(0, understoryW, understoryH, understoryCellSize, kUnderstoryDist);
             }
-            if (texSaplingGrid) {
+            if (runSaplings) {
                 dispatchGrid(1, saplingW, saplingH, saplingCellSize, kSaplingDist);
             }
             gl.memoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
         }
 
         const uint32_t maxCullWork = staticInstanceCount +
-            ((settings.enable_understory && (texUnderstoryGrid || texSaplingGrid)) ? kMaxScatterInstances : 0u);
+            ((runUnderstory || runSaplings) ? kMaxScatterInstances : 0u);
         const uint32_t cullGroups = (maxCullWork + 255u) / 256u;
 
         if (cullGroups > 0) {
@@ -1740,7 +1792,12 @@ void ForestRenderer::Impl::renderFrameInternal(const CameraState& cam,
             gl.uniform1f(gl.getUniformLocation(progCullCount, "uLodBias"), settings.lod_bias);
             gl.uniform1i(gl.getUniformLocation(progCullCount, "uForceLod"), forceLod);
             gl.uniform1i(gl.getUniformLocation(progCullCount, "uEnableHiZ"), (forceLod < 0) ? 1 : 0);
-            gl.uniform1i(gl.getUniformLocation(progCullCount, "uEnableDeadwood"), settings.enable_deadwood ? 1 : 0);
+            gl.uniform1i(gl.getUniformLocation(progCullCount, "uEnableTrees"), settings.enable_trees ? 1 : 0);
+            gl.uniform1i(gl.getUniformLocation(progCullCount, "uEnableSaplings"), settings.enable_saplings ? 1 : 0);
+            gl.uniform1i(gl.getUniformLocation(progCullCount, "uEnableDeadStanding"),
+                         (settings.enable_deadwood && settings.enable_dead_standing) ? 1 : 0);
+            gl.uniform1i(gl.getUniformLocation(progCullCount, "uEnableDeadLying"),
+                         (settings.enable_deadwood && settings.enable_dead_lying) ? 1 : 0);
             gl.uniform1i(gl.getUniformLocation(progCullCount, "uEnableUnderstory"), settings.enable_understory ? 1 : 0);
             gl.uniform1f(gl.getUniformLocation(progCullCount, "uSeasonDay"), settings.season_day_of_yr);
             gl.uniform2i(gl.getUniformLocation(progCullCount, "uHiZSize"), hizW, hizH);
@@ -1822,9 +1879,50 @@ void ForestRenderer::Impl::renderFrameInternal(const CameraState& cam,
     }
     endT();
 
-    // Re-bind HDR G-Buffer for geometry & impostor passes
+    // Re-bind HDR G-Buffer for shaded terrain, geometry & impostor passes
     gl.bindFramebuffer(GL_FRAMEBUFFER, fboHdr);
     glViewport(0, 0, viewportWidth, viewportHeight);
+
+    // -------------------------------------------------------------------------
+    // PASS 4.5: Shaded Terrain (uses fresh current-frame CSM shadows & early-Z)
+    // -------------------------------------------------------------------------
+    beginT(kTimerTerrain);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_FALSE);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+
+    gl.useProgram(progTerrain);
+    gl.uniformMatrix4fv(gl.getUniformLocation(progTerrain, "uViewProj"), 1, GL_FALSE, glm::value_ptr(viewProj));
+    gl.uniform3fv(gl.getUniformLocation(progTerrain, "uCamPos"), 1, glm::value_ptr(camPos));
+    gl.uniform3fv(gl.getUniformLocation(progTerrain, "uSunDir"), 1, glm::value_ptr(sunDir));
+    gl.uniform2f(gl.getUniformLocation(progTerrain, "uElevRange"), terrainData.minElev, terrainData.maxElev);
+    gl.uniform1f(gl.getUniformLocation(progTerrain, "uFogDensity"), settings.fog_density);
+    gl.uniform1f(gl.getUniformLocation(progTerrain, "uOverlayOpacity"), overlayOpacity);
+    gl.uniform1i(gl.getUniformLocation(progTerrain, "uHasUnderstory"), (texUnderstoryGrid && settings.enable_understory) ? 1 : 0);
+    gl.uniform1i(gl.getUniformLocation(progTerrain, "uHasSaplings"), (texSaplingGrid && settings.enable_saplings) ? 1 : 0);
+    gl.uniform1f(gl.getUniformLocation(progTerrain, "uSaplingDist"), kSaplingDist);
+    const GLint lTerrainSapTint = gl.getUniformLocation(progTerrain, "uSpeciesTintId");
+    if (lTerrainSapTint >= 0) {
+        gl.uniform1uiv(lTerrainSapTint, 64, saplingSpeciesTintIds.data());
+    }
+    gl.uniform1i(gl.getUniformLocation(progTerrain, "uUseProceduralTex"), useProceduralTerrainTex ? 1 : 0);
+    gl.uniform1f(gl.getUniformLocation(progTerrain, "uSeasonDay"), settings.season_day_of_yr);
+    bindCsmUniforms(progTerrain, csmMat, csmSplits);
+    bindLightingUniforms(progTerrain, true);
+    bindTintUniforms(progTerrain);
+
+    gl.activeTexture(GL_TEXTURE0 + 12); glBindTexture(GL_TEXTURE_2D, texGrass);      gl.bindSampler(12, samplerRepeatAniso);
+    gl.activeTexture(GL_TEXTURE0 + 13); glBindTexture(GL_TEXTURE_2D, texGrassDry);   gl.bindSampler(13, samplerRepeatAniso);
+    gl.activeTexture(GL_TEXTURE0 + 14); glBindTexture(GL_TEXTURE_2D, texRock);       gl.bindSampler(14, samplerRepeatAniso);
+    gl.activeTexture(GL_TEXTURE0 + 15); glBindTexture(GL_TEXTURE_2D, texRockNormal); gl.bindSampler(15, samplerRepeatAniso);
+    gl.activeTexture(GL_TEXTURE0 + 16); glBindTexture(GL_TEXTURE_2D, texOverlay);    gl.bindSampler(16, samplerClampLinear);
+
+    stats.terrainPatches = drawTerrainPatches(progTerrain, frustum, true, camPos, true, fp.minTerrainPatchSize);
+    glDepthFunc(GL_LESS);
+    glDepthMask(GL_TRUE);
+    endT();
 
     // -------------------------------------------------------------------------
     // PASS 5: LOD 0-2 Tree / Deadwood / Sapling / Understory (2 MDI calls)
@@ -1844,6 +1942,7 @@ void ForestRenderer::Impl::renderFrameInternal(const CameraState& cam,
         bindScatterUniforms(progTreeGeom, camPos);
         bindCsmUniforms(progTreeGeom, csmMat, csmSplits);
         bindLightingUniforms(progTreeGeom, true);
+        bindTintUniforms(progTreeGeom);
 
         gl.bindVertexArray(vaoTrees);
         gl.bindBuffer(GL_DRAW_INDIRECT_BUFFER, ssboIndirectCmds);
@@ -1889,6 +1988,7 @@ void ForestRenderer::Impl::renderFrameInternal(const CameraState& cam,
         bindScatterUniforms(progImpostor, camPos);
         bindCsmUniforms(progImpostor, csmMat, csmSplits);
         bindLightingUniforms(progImpostor, true);
+        bindTintUniforms(progImpostor);
 
         gl.bindVertexArray(vaoEmpty);
         gl.bindBuffer(GL_DRAW_INDIRECT_BUFFER, ssboImpostorCmd);
@@ -2046,6 +2146,71 @@ void ForestRenderer::renderFrame(const CameraState& cam,
         gl.activeTexture(GL_TEXTURE0);
         gl.bindSampler(0, 0);
     }
+}
+
+bool ForestRenderer::renderSingleFrameRgba(const CameraState& cam,
+                                           int width,
+                                           int height,
+                                           std::vector<uint8_t>& outRgbaBottomUp,
+                                           float timeSec,
+                                           std::string* outError) {
+    if (!m_impl->gl.loaded) {
+        if (outError) *outError = "ForestRenderer not initialized";
+        return false;
+    }
+    if (width <= 0 || height <= 0) {
+        if (outError) *outError = "Invalid capture dimensions";
+        return false;
+    }
+
+    auto& gl = m_impl->gl;
+    GLint prevFbo = 0;
+    GLint prevViewport[4] = {0, 0, width, height};
+    GLint prevActiveTex = GL_TEXTURE0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevFbo);
+    glGetIntegerv(GL_VIEWPORT, prevViewport);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+
+    if (m_impl->fboCapture == 0 || m_impl->captureW != width || m_impl->captureH != height) {
+        if (m_impl->fboCapture) { gl.deleteFramebuffers(1, &m_impl->fboCapture); m_impl->fboCapture = 0; }
+        if (m_impl->texCapture) { glDeleteTextures(1, &m_impl->texCapture); m_impl->texCapture = 0; }
+        m_impl->captureW = width;
+        m_impl->captureH = height;
+
+        glGenTextures(1, &m_impl->texCapture);
+        glBindTexture(GL_TEXTURE_2D, m_impl->texCapture);
+        gl.texStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
+        gl.genFramebuffers(1, &m_impl->fboCapture);
+        gl.bindFramebuffer(GL_FRAMEBUFFER, m_impl->fboCapture);
+        gl.framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_impl->texCapture, 0);
+        if (gl.checkFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            gl.deleteFramebuffers(1, &m_impl->fboCapture); m_impl->fboCapture = 0;
+            glDeleteTextures(1, &m_impl->texCapture); m_impl->texCapture = 0;
+            m_impl->captureW = m_impl->captureH = 0;
+            gl.bindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+            glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+            if (outError) *outError = "Failed to create offscreen capture FBO";
+            return false;
+        }
+    }
+
+    FrameParams fp{};
+    m_impl->renderFrameInternal(cam, width, height, timeSec, m_impl->fboCapture, false, fp);
+
+    gl.bindFramebuffer(GL_FRAMEBUFFER, m_impl->fboCapture);
+    outRgbaBottomUp.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, outRgbaBottomUp.data());
+
+    gl.useProgram(0);
+    gl.bindVertexArray(0);
+    gl.bindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+    gl.activeTexture(GL_TEXTURE0);
+    gl.bindSampler(0, 0);
+    gl.activeTexture(static_cast<GLenum>(prevActiveTex));
+    gl.bindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+    return true;
 }
 
 bool ForestRenderer::renderHighQualityStill(const CameraState& cam,

@@ -30,9 +30,14 @@ int main(int argc, char** argv) {
     const std::string demPath = argv[2];
     const std::string pdbPath = argv[3];
 
-    // 1. Load trees.pak metadata + verify SpeciesMapper on European codes
-    forest3d::PakAssetData pak;
+    // 1. Load trees.pak header & metadata + verify SpeciesMapper overrides & European codes
+    forest3d::PakHeader hdr{};
     std::string err;
+    CHECK(forest3d::PakAssetData::readHeader(pakPath, hdr, &err));
+    CHECK(hdr.prototype_count == 151);
+    CHECK(hdr.species_count >= 11);
+
+    forest3d::PakAssetData pak;
     CHECK(pak.loadFromFile(pakPath, &err, false));
     if (!err.empty()) std::cerr << "pak err: " << err << "\n";
     CHECK(pak.prototypes.size() == 151);
@@ -40,6 +45,30 @@ int main(int argc, char** argv) {
     CHECK(pak.textures.size() >= 304);
 
     forest3d::SpeciesMapper mapper(pak);
+    CHECK(mapper.availablePakSpecies().size() == pak.species.size());
+    const auto directPiab = mapper.resolveSpeciesDetailed("piab");
+    CHECK(directPiab.matchKind == forest3d::SpeciesMatchKind::Direct && directPiab.pakCode == "piab");
+    const auto fbAcpl = mapper.resolveSpeciesDetailed("acpl");
+    CHECK(fbAcpl.matchKind == forest3d::SpeciesMatchKind::BuiltInFallback && fbAcpl.pakCode == "acps");
+    const auto unkRes = mapper.resolveSpeciesDetailed("xxxx");
+    CHECK(unkRes.matchKind == forest3d::SpeciesMatchKind::DefaultFallback);
+
+    // Runtime species overrides take precedence over both direct and fallback mappings
+    CHECK(mapper.setSpeciesOverride("xxxx", "fasy"));
+    const auto ovUnk = mapper.resolveSpeciesDetailed("XXXX");
+    CHECK(ovUnk.matchKind == forest3d::SpeciesMatchKind::UserOverride && ovUnk.pakCode == "fasy");
+    CHECK(mapper.setSpeciesOverride("piab", "qupe"));
+    const auto ovDir = mapper.resolveSpeciesDetailed("piab");
+    CHECK(ovDir.matchKind == forest3d::SpeciesMatchKind::UserOverride && ovDir.pakCode == "qupe");
+    // Invalid target code must return false WITHOUT erasing existing valid overrides
+    CHECK(!mapper.setSpeciesOverride("piab", "nonexistent_code"));
+    const auto ovPreserved = mapper.resolveSpeciesDetailed("piab");
+    CHECK(ovPreserved.matchKind == forest3d::SpeciesMatchKind::UserOverride && ovPreserved.pakCode == "qupe");
+    CHECK(!mapper.setSpeciesOverride("xxxx", "nonexistent_code"));
+    CHECK(mapper.resolveSpeciesDetailed("xxxx").pakCode == "fasy");
+    mapper.clearSpeciesOverrides();
+    CHECK(mapper.resolveSpeciesDetailed("piab").matchKind == forest3d::SpeciesMatchKind::Direct);
+    CHECK(forest3d::packTintRgba(0x12, 0x34, 0x56, 0x78) == 0x12345678u);
     const char* test2Species[] = {"abal", "acpl", "acps", "algl", "alin", "alvi", "fasy",
                                   "frex", "lade", "piab", "soar", "soau", "tico", "ulgl"};
     for (const char* code : test2Species) {

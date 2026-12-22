@@ -8,6 +8,7 @@
 #include "forest3d/SceneData.h"
 #include "forest3d/Types.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -80,7 +81,15 @@ public:
     // Optionally frees CPU payloads inside `pak` after upload.
     bool loadAssetPack(PakAssetData& pak, bool releaseCpuPayloads = true, std::string* outError = nullptr);
     bool loadAssetPack(const std::string& pakPath, std::string* outError = nullptr);
+    bool isAssetPackLoaded() const noexcept;
+    SpeciesMapper& speciesMapper() noexcept;
     const SpeciesMapper& speciesMapper() const noexcept;
+
+    // Upload 32-slot per-instance tint palette (0xRRGGBBAA sRGB via packTintRgba(); slot 0 is untinted).
+    // Converted to linear RGB on upload; alpha modulates per-slot tint weight (0..255 -> 0..1).
+    void setTintPalette(const std::array<uint32_t, 32>& rgba);
+    // Optional per-PakSpeciesDesc (0..63) tint ID (0..31) applied to GPU-scattered 2 m saplings.
+    void setSaplingSpeciesTintIds(const std::array<uint8_t, 64>& tintIds);
 
     // Load terrain textures from EcoViz Resources directory (procedural fallback if missing).
     void setTerrainTextureDir(const std::string& dirPath);
@@ -102,7 +111,7 @@ public:
     void setSaplingGrid(const SaplingGridData& grid);
 
     // Convenience: upload complete SceneData bundle.
-    bool loadScene(const SceneData& scene, std::string* outError = nullptr);
+    bool loadScene(const SceneData& scene, std::string* outError = nullptr, bool applyDefaultSettings = true);
 
     // Render settings & debug overrides
     RenderSettings& settings() noexcept;
@@ -118,6 +127,14 @@ public:
                      float timeSec = 0.0f,
                      uint32_t targetFbo = 0,
                      bool syncStats = false);
+
+    // Render one standard real-time frame into an internal offscreen RGBA8 FBO (bottom-up OpenGL pixel layout).
+    bool renderSingleFrameRgba(const CameraState& camera,
+                               int width,
+                               int height,
+                               std::vector<uint8_t>& outRgbaBottomUp,
+                               float timeSec = 0.0f,
+                               std::string* outError = nullptr);
 
     // Offline-quality multi-sample accumulation still render (returns top-down RGBA8 buffer).
     bool renderHighQualityStill(const CameraState& camera,

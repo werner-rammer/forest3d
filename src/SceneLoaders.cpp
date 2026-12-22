@@ -634,18 +634,27 @@ void buildInstancesFromPdb(const PdbDataset& pdb,
         const int gh = std::clamp(static_cast<int>(std::ceil(wd / cellSize)), 1, 2048);
         const float effCellX = ww / static_cast<float>(gw);
         const float effCellZ = wd / static_cast<float>(gh);
-        // Only allocate 2 m grid directly if the DEM fits reasonably; otherwise cover the PDB bounds
-        if (ww <= 4200.0f && wd <= 4200.0f) {
-            outSaplings.width = gw;
-            outSaplings.height = gh;
-            outSaplings.cellSize = std::max(effCellX, effCellZ);
-            outSaplings.cells.assign(static_cast<size_t>(gw) * gh, SaplingCellGPU{});
+        // Replicate each cohort into up to clamp(round(nplants), 1, 4) slots per cell,
+        // prioritizing tallest cohorts when a cell fills up and clamping < 0.25 m seedlings
+        // to <= 0.20 m so 5 cm quantization stays strictly below the 3D threshold.
+        auto packCohortsToGrid = [&](SaplingGridData& dst, float cellSz, int gw, int gh) {
+            dst.width = gw;
+            dst.height = gh;
+            dst.cellSize = cellSz;
+            dst.cells.assign(static_cast<size_t>(gw) * gh, SaplingCellGPU{});
 
-            for (const auto& c : pdb.cohorts) {
+            std::vector<size_t> order(pdb.cohorts.size());
+            for (size_t i = 0; i < pdb.cohorts.size(); ++i) order[i] = i;
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return pdb.cohorts[a].height > pdb.cohorts[b].height;
+            });
+
+            for (size_t idx : order) {
+                const auto& c = pdb.cohorts[idx];
                 const float wx = c.xs + shiftX;
                 const float wz = shiftZ + flipY * c.ys;
-                const int cx = static_cast<int>(wx / outSaplings.cellSize);
-                const int cz = static_cast<int>(wz / outSaplings.cellSize);
+                const int cx = static_cast<int>(wx / cellSz);
+                const int cz = static_cast<int>(wz / cellSz);
                 if (cx < 0 || cx >= gw || cz < 0 || cz >= gh) continue;
 
                 const std::string spKey(c.speciesCode);
@@ -654,45 +663,32 @@ void buildInstancesFromPdb(const PdbDataset& pdb,
                 if (it != spCache.end()) spId = it->second;
                 else { spId = mapper.resolveSpeciesId(spKey); spCache[spKey] = spId; }
 
-                auto& cell = outSaplings.cells[static_cast<size_t>(cz) * gw + cx];
-                for (int s = 0; s < 4; ++s) {
-                    if (cell.slots[s] == 0) {
-                        cell.slots[s] = packSaplingSlot(static_cast<uint8_t>(spId + 1), c.height, false, false, c.nplants > 4.0f);
-                        break;
+                const int reps = std::clamp(static_cast<int>(std::lround(c.nplants)), 1, 4);
+                const float hPack = (c.height < 0.25f) ? std::min(c.height, 0.20f) : c.height;
+                const uint16_t packed = packSaplingSlot(
+                    static_cast<uint8_t>(std::min<uint16_t>(static_cast<uint16_t>(spId + 1u), 63u)),
+                    hPack, false, false, c.nplants >= 3.0f);
+
+                auto& cell = dst.cells[static_cast<size_t>(cz) * gw + cx];
+                int placed = 0;
+                for (int s = 0; s < 4 && placed < reps; ++s) {
+                    if (cell.slot(s) == 0) {
+                        cell.slot(s) = packed;
+                        ++placed;
                     }
                 }
             }
+        };
+
+        // Only allocate 2 m grid directly if the DEM fits reasonably; otherwise cover the PDB bounds
+        if (ww <= 4200.0f && wd <= 4200.0f) {
+            packCohortsToGrid(outSaplings, std::max(effCellX, effCellZ), gw, gh);
         } else {
-            // Large DEM (e.g., 9.5 x 7.3 km): keep a 4 m cell sapling grid over the full world
+            // Large DEM (e.g., 9.5 x 7.3 km): keep a 4 m+ cell sapling grid over the full world
             const float bigCell = std::max(ww / 2048.0f, wd / 2048.0f);
             const int bw = std::max(1, static_cast<int>(std::ceil(ww / bigCell)));
             const int bh = std::max(1, static_cast<int>(std::ceil(wd / bigCell)));
-            outSaplings.width = bw;
-            outSaplings.height = bh;
-            outSaplings.cellSize = bigCell;
-            outSaplings.cells.assign(static_cast<size_t>(bw) * bh, SaplingCellGPU{});
-
-            for (const auto& c : pdb.cohorts) {
-                const float wx = c.xs + shiftX;
-                const float wz = shiftZ + flipY * c.ys;
-                const int cx = static_cast<int>(wx / bigCell);
-                const int cz = static_cast<int>(wz / bigCell);
-                if (cx < 0 || cx >= bw || cz < 0 || cz >= bh) continue;
-
-                const std::string spKey(c.speciesCode);
-                uint16_t spId = 0;
-                auto it = spCache.find(spKey);
-                if (it != spCache.end()) spId = it->second;
-                else { spId = mapper.resolveSpeciesId(spKey); spCache[spKey] = spId; }
-
-                auto& cell = outSaplings.cells[static_cast<size_t>(cz) * bw + cx];
-                for (int s = 0; s < 4; ++s) {
-                    if (cell.slots[s] == 0) {
-                        cell.slots[s] = packSaplingSlot(static_cast<uint8_t>(spId + 1), c.height, false, false, c.nplants > 4.0f);
-                        break;
-                    }
-                }
-            }
+            packCohortsToGrid(outSaplings, bigCell, bw, bh);
         }
     }
 }

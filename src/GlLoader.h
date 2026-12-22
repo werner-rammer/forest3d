@@ -347,6 +347,7 @@ using PFN_glTexSubImage3D               = void (F3D_APIENTRY*)(GLenum, GLint, GL
 using PFN_glUniform1f                   = void (F3D_APIENTRY*)(GLint, GLfloat);
 using PFN_glUniform1i                   = void (F3D_APIENTRY*)(GLint, GLint);
 using PFN_glUniform1ui                  = void (F3D_APIENTRY*)(GLint, GLuint);
+using PFN_glUniform1uiv                 = void (F3D_APIENTRY*)(GLint, GLsizei, const GLuint*);
 using PFN_glUniform2f                   = void (F3D_APIENTRY*)(GLint, GLfloat, GLfloat);
 using PFN_glUniform2i                   = void (F3D_APIENTRY*)(GLint, GLint, GLint);
 using PFN_glUniform3f                   = void (F3D_APIENTRY*)(GLint, GLfloat, GLfloat, GLfloat);
@@ -437,6 +438,7 @@ struct GlApi {
     PFN_glUniform1f                 uniform1f = nullptr;
     PFN_glUniform1i                 uniform1i = nullptr;
     PFN_glUniform1ui                uniform1ui = nullptr;
+    PFN_glUniform1uiv               uniform1uiv = nullptr;
     PFN_glUniform2f                 uniform2f = nullptr;
     PFN_glUniform2i                 uniform2i = nullptr;
     PFN_glUniform3f                 uniform3f = nullptr;

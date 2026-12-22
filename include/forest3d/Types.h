@@ -124,6 +124,14 @@ inline uint8_t     treeFlagDecayClass(uint16_t f)  noexcept { return static_cast
 inline DeathReason treeFlagDeathReason(uint16_t f) noexcept { return static_cast<DeathReason>((f & TREE_FLAG_REASON_MASK) >> TREE_FLAG_REASON_SHIFT); }
 inline uint8_t     treeFlagTintId(uint16_t f)      noexcept { return static_cast<uint8_t>((f & TREE_FLAG_TINT_MASK) >> TREE_FLAG_TINT_SHIFT); }
 
+// Pack 8-bit sRGB RGBA channels into canonical 0xRRGGBBAA uint32 for ForestRenderer::setTintPalette().
+inline constexpr uint32_t packTintRgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255u) noexcept {
+    return (static_cast<uint32_t>(r) << 24u) |
+           (static_cast<uint32_t>(g) << 16u) |
+           (static_cast<uint32_t>(b) << 8u)  |
+           static_cast<uint32_t>(a);
+}
+
 // -----------------------------------------------------------------------------
 // Compact 16-Byte GPU Instance (Tree, Sapling, Standing Snag, or Lying Log)
 // -----------------------------------------------------------------------------
@@ -242,6 +250,8 @@ inline UnderstoryCell makeLegacyGrassCell(float grassCover01, float lif01, uint8
 #endif
 struct SaplingCellGPU {
     uint16_t slots[4];
+    uint16_t& slot(int i) noexcept { return slots[i]; }
+    uint16_t  slot(int i) const noexcept { return slots[i]; }
 };
 #ifdef F3D_RESTORE_SLOTS_MACRO
 #  pragma pop_macro("slots")
@@ -290,10 +300,20 @@ struct RenderSettings {
     float wind_strength     = 0.35f;
     float season_day_of_yr  = 180.0f;  // 1..365 (drives autumn tint & deciduous leaf-off)
     float lod_bias          = 1.35f;
-    bool  enable_shadows    = true;
-    bool  enable_ssao       = true;
-    bool  enable_understory = true;
-    bool  enable_deadwood   = true;
+    bool  enable_shadows       = true;
+    bool  enable_ssao          = true;
+    bool  enable_trees         = true;
+    bool  enable_saplings      = true;
+    bool  enable_dead_standing = true;
+    bool  enable_dead_lying    = true;
+    bool  enable_understory    = true;
+    bool  enable_deadwood      = true;  // Master deadwood switch (combined with enable_dead_standing / enable_dead_lying)
+
+    // Per-instance 32-slot GPU color over-tinting (TreeInstance::flags tintId 1..31)
+    float tint_strength            = 0.0f;   // 0.0 = natural, 1.0 = full over-tint
+    float tint_foliage_weight      = 1.0f;   // Multiplier applied to foliage & impostor canopies
+    float tint_wood_weight         = 0.35f;  // Multiplier applied to trunks, branches & deadwood
+    bool  highlight_dim_unselected = false;  // Dim & desaturate instances without TREE_FLAG_SELECTED
 
     // Extended atmosphere, lighting & grading controls
     float exposure          = 1.0f;

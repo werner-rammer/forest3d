@@ -256,6 +256,93 @@ bool PakAssetData::loadFromFile(const std::string& path, std::string* outError, 
     return true;
 }
 
+bool PakAssetData::readHeader(const std::string& path, PakHeader& outHeader, std::string* outError) {
+    outHeader = PakHeader{};
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) {
+        return setErr(outError, "Cannot open asset pack: " + path);
+    }
+    const auto endPos = ifs.tellg();
+    if (endPos < static_cast<std::streamoff>(sizeof(PakHeader))) {
+        return setErr(outError, "Asset pack too small: " + path);
+    }
+    const uint64_t fileSize = static_cast<uint64_t>(endPos);
+    ifs.seekg(0, std::ios::beg);
+
+    ifs.read(reinterpret_cast<char*>(&outHeader), sizeof(PakHeader));
+    if (!ifs) return setErr(outError, "Failed to read PakHeader");
+    if (outHeader.magic != PAK_MAGIC) return setErr(outError, "Invalid PAK magic");
+    if (outHeader.version_major != PAK_VERSION_MAJOR) {
+        return setErr(outError, "Unsupported PAK major version");
+    }
+    if (outHeader.header_size != sizeof(PakHeader)) {
+        return setErr(outError, "Unexpected PakHeader size");
+    }
+    if (outHeader.total_file_size != fileSize) {
+        return setErr(outError, "PAK file size mismatch");
+    }
+    if (outHeader.data_offset > fileSize) {
+        return setErr(outError, "PAK data_offset out of range");
+    }
+    return true;
+}
+
+bool PakAssetData::loadMetadataOnly(const std::string& path, std::string* outError) {
+    *this = PakAssetData{};
+    if (!readHeader(path, header, outError)) return false;
+
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return setErr(outError, "Cannot open asset pack: " + path);
+    }
+
+    const size_t tablesBytes = static_cast<size_t>(header.data_offset - header.species_offset);
+    if (header.species_offset < sizeof(PakHeader) || header.species_offset > header.data_offset) {
+        return setErr(outError, "Invalid PAK table offsets");
+    }
+    std::vector<uint8_t> tableRaw(tablesBytes);
+    ifs.seekg(static_cast<std::streamoff>(header.species_offset), std::ios::beg);
+    ifs.read(reinterpret_cast<char*>(tableRaw.data()), static_cast<std::streamsize>(tablesBytes));
+    if (!ifs) return setErr(outError, "Failed to read PAK metadata tables");
+
+    auto copyTable = [&](uint64_t offset, uint32_t count, auto& vec) -> bool {
+        using T = typename std::decay_t<decltype(vec)>::value_type;
+        const uint64_t bytes = static_cast<uint64_t>(count) * sizeof(T);
+        if (offset < header.species_offset || offset + bytes > header.data_offset) {
+            return setErr(outError, "PAK table bounds invalid");
+        }
+        vec.resize(count);
+        if (bytes > 0) {
+            std::memcpy(vec.data(), tableRaw.data() + (offset - header.species_offset), static_cast<size_t>(bytes));
+        }
+        return true;
+    };
+
+    std::vector<PakSubmeshDesc> rawSubmeshes;
+    std::vector<PakTextureDesc> rawTextures;
+    std::vector<PakBlobDesc>    blobs;
+
+    if (!copyTable(header.species_offset,   header.species_count,   species)) return false;
+    if (!copyTable(header.pft_offset,       header.pft_count,       pfts)) return false;
+    if (!copyTable(header.prototype_offset, header.prototype_count, prototypes)) return false;
+    if (!copyTable(header.submesh_offset,   header.submesh_count,   rawSubmeshes)) return false;
+    if (!copyTable(header.material_offset,  header.material_count,  materials)) return false;
+    if (!copyTable(header.texture_offset,   header.texture_count,   rawTextures)) return false;
+    if (!copyTable(header.blob_offset,      header.blob_count,      blobs)) return false;
+
+    uint64_t chk = fnv1a64(species.data(), species.size() * sizeof(PakSpeciesDesc));
+    chk = fnv1a64(pfts.data(), pfts.size() * sizeof(PakUnderstoryPftDesc), chk);
+    chk = fnv1a64(prototypes.data(), prototypes.size() * sizeof(PakPrototypeDesc), chk);
+    chk = fnv1a64(rawSubmeshes.data(), rawSubmeshes.size() * sizeof(PakSubmeshDesc), chk);
+    chk = fnv1a64(materials.data(), materials.size() * sizeof(PakMaterialDesc), chk);
+    chk = fnv1a64(rawTextures.data(), rawTextures.size() * sizeof(PakTextureDesc), chk);
+    chk = fnv1a64(blobs.data(), blobs.size() * sizeof(PakBlobDesc), chk);
+    if (chk != header.table_checksum) {
+        return setErr(outError, "PAK metadata table checksum mismatch");
+    }
+    return true;
+}
+
 void PakAssetData::releasePayloads() {
     std::vector<PakVertex>().swap(vertices);
     std::vector<uint32_t>().swap(indices);
@@ -322,6 +409,78 @@ void SpeciesMapper::init(const PakAssetData& pak) {
     for (const char* c : {"laka", "lasi"}) {
         mapFallback(c, "lade");
     }
+
+    rebuildOverrideIndices();
+}
+
+void SpeciesMapper::rebuildOverrideIndices() {
+    m_overrideMap.clear();
+    for (const auto& kv : m_overrideCodes) {
+        auto it = m_directMap.find(kv.second);
+        if (it != m_directMap.end()) {
+            m_overrideMap[kv.first] = it->second;
+        }
+    }
+}
+
+bool SpeciesMapper::setSpeciesOverride(const std::string& srcCode, const std::string& pakSpeciesCode) {
+    const std::string src = toLowerTrimmed(srcCode);
+    const std::string dst = toLowerTrimmed(pakSpeciesCode);
+    if (src.empty()) return false;
+    if (dst.empty()) {
+        removeSpeciesOverride(src);
+        return true;
+    }
+    if (m_directMap.empty()) {
+        m_overrideCodes[src] = dst;
+        return true;  // Deferred until init(pak)
+    }
+    auto it = m_directMap.find(dst);
+    if (it != m_directMap.end()) {
+        m_overrideCodes[src] = dst;
+        m_overrideMap[src] = it->second;
+        return true;
+    }
+    return false;
+}
+
+void SpeciesMapper::removeSpeciesOverride(const std::string& srcCode) {
+    const std::string src = toLowerTrimmed(srcCode);
+    m_overrideCodes.erase(src);
+    m_overrideMap.erase(src);
+}
+
+void SpeciesMapper::clearSpeciesOverrides() {
+    m_overrideCodes.clear();
+    m_overrideMap.clear();
+}
+
+std::string SpeciesMapper::pakSpeciesCode(uint16_t speciesId) const {
+    if (speciesId >= m_species.size()) return {};
+    const auto& sp = m_species[speciesId];
+    return toLowerTrimmed(std::string(sp.code, sizeof(sp.code)));
+}
+
+std::string SpeciesMapper::pakSpeciesName(uint16_t speciesId) const {
+    if (speciesId >= m_species.size()) return {};
+    const auto& sp = m_species[speciesId];
+    const char* end = std::find(sp.name, sp.name + sizeof(sp.name), '\0');
+    return std::string(sp.name, static_cast<size_t>(end - sp.name));
+}
+
+std::vector<PakSpeciesInfo> SpeciesMapper::availablePakSpecies() const {
+    std::vector<PakSpeciesInfo> out;
+    out.reserve(m_species.size());
+    for (size_t i = 0; i < m_species.size(); ++i) {
+        PakSpeciesInfo info{};
+        info.speciesId = static_cast<uint16_t>(i);
+        info.code = pakSpeciesCode(info.speciesId);
+        info.name = pakSpeciesName(info.speciesId);
+        info.isConifer = (m_species[i].flags & PROTO_CONIFER) != 0;
+        info.isDeciduous = (m_species[i].flags & PROTO_DECIDUOUS) != 0;
+        out.push_back(std::move(info));
+    }
+    return out;
 }
 
 int SpeciesMapper::findDirectSpeciesIndex(const std::string& code) const {
@@ -330,20 +489,41 @@ int SpeciesMapper::findDirectSpeciesIndex(const std::string& code) const {
     return (it != m_directMap.end()) ? static_cast<int>(it->second) : -1;
 }
 
-uint16_t SpeciesMapper::resolveSpeciesId(const std::string& code, bool* outExactOrKnown) const {
+SpeciesResolution SpeciesMapper::resolveSpeciesDetailed(const std::string& code) const {
+    SpeciesResolution res{};
     const auto key = toLowerTrimmed(code);
-    auto it = m_directMap.find(key);
-    if (it != m_directMap.end()) {
-        if (outExactOrKnown) *outExactOrKnown = true;
-        return it->second;
+
+    auto ov = m_overrideMap.find(key);
+    if (ov != m_overrideMap.end()) {
+        res.speciesId = ov->second;
+        res.matchKind = SpeciesMatchKind::UserOverride;
+    } else {
+        auto it = m_directMap.find(key);
+        if (it != m_directMap.end()) {
+            res.speciesId = it->second;
+            res.matchKind = SpeciesMatchKind::Direct;
+        } else {
+            auto fb = m_fallbackMap.find(key);
+            if (fb != m_fallbackMap.end()) {
+                res.speciesId = fb->second;
+                res.matchKind = SpeciesMatchKind::BuiltInFallback;
+            } else {
+                res.speciesId = m_defaultSpeciesId;
+                res.matchKind = SpeciesMatchKind::DefaultFallback;
+            }
+        }
     }
-    auto fb = m_fallbackMap.find(key);
-    if (fb != m_fallbackMap.end()) {
-        if (outExactOrKnown) *outExactOrKnown = true;
-        return fb->second;
+    res.pakCode = pakSpeciesCode(res.speciesId);
+    res.pakName = pakSpeciesName(res.speciesId);
+    return res;
+}
+
+uint16_t SpeciesMapper::resolveSpeciesId(const std::string& code, bool* outExactOrKnown) const {
+    const SpeciesResolution res = resolveSpeciesDetailed(code);
+    if (outExactOrKnown) {
+        *outExactOrKnown = (res.matchKind != SpeciesMatchKind::DefaultFallback);
     }
-    if (outExactOrKnown) *outExactOrKnown = false;
-    return m_defaultSpeciesId;
+    return res.speciesId;
 }
 
 bool SpeciesMapper::isConifer(uint16_t speciesId) const {
@@ -375,7 +555,7 @@ uint16_t SpeciesMapper::selectLivingPrototype(uint16_t speciesId,
     uint16_t bestId = sp.living_proto_start;
     float bestScore = std::numeric_limits<float>::max();
 
-    auto scoreRange = [&](bool strictCategory) {
+    auto scoreRange = [&](bool strictCategory, bool skipSparseSaplings) {
         for (uint16_t i = 0; i < sp.living_proto_count; ++i) {
             const uint16_t pid = static_cast<uint16_t>(sp.living_proto_start + i);
             if (pid >= m_prototypes.size()) continue;
@@ -384,6 +564,10 @@ uint16_t SpeciesMapper::selectLivingPrototype(uint16_t speciesId,
             if (strictCategory) {
                 if (wantSapling && cat != AssetCategory::Sapling) continue;
                 if (!wantSapling && cat != AssetCategory::Tree) continue;
+            }
+            if (skipSparseSaplings && wantSapling && cat == AssetCategory::Sapling) {
+                const float ratio = p.crown_radius / std::max(p.nominal_height, 0.1f);
+                if (ratio < 0.24f) continue;
             }
             const float hNom = std::max(p.nominal_height, 0.2f);
             const float hTarget = std::max(heightM, 0.2f);
@@ -402,9 +586,14 @@ uint16_t SpeciesMapper::selectLivingPrototype(uint16_t speciesId,
         }
     };
 
-    scoreRange(true);
+    if (wantSapling) {
+        scoreRange(true, true);
+    }
     if (bestScore == std::numeric_limits<float>::max()) {
-        scoreRange(false);
+        scoreRange(true, false);
+    }
+    if (bestScore == std::numeric_limits<float>::max()) {
+        scoreRange(false, false);
     }
     return bestId;
 }

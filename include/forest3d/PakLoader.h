@@ -45,6 +45,13 @@ struct PakAssetData {
     // Load and validate trees.pak from disk. Decompresses zstd blobs into CPU memory.
     bool loadFromFile(const std::string& path, std::string* outError = nullptr, bool verifyCrc = false);
 
+    // Lightweight header-only inspection (fast validation without decompressing blobs).
+    static bool readHeader(const std::string& path, PakHeader& outHeader, std::string* outError = nullptr);
+
+    // Load only the uncompressed metadata tables (species, PFTs, prototypes, materials) in <1 ms
+    // without decompressing geometry/texture blobs — ideal for CPU-side SpeciesMapper initialization.
+    bool loadMetadataOnly(const std::string& path, std::string* outError = nullptr);
+
     // Free bulky CPU payload arrays after GPU upload (metadata tables remain).
     void releasePayloads();
 
@@ -63,6 +70,28 @@ struct PakAssetData {
 // -----------------------------------------------------------------------------
 // Species & Prototype Selector (with European ecological fallback mapping)
 // -----------------------------------------------------------------------------
+enum class SpeciesMatchKind : uint8_t {
+    Direct          = 0,  // Exact match to a species baked in trees.pak
+    UserOverride    = 1,  // Matched via runtime setSpeciesOverride()
+    BuiltInFallback = 2,  // Matched via built-in European ecological fallback
+    DefaultFallback = 3,  // Unknown code -> default species (piab / 0)
+};
+
+struct SpeciesResolution {
+    uint16_t         speciesId = 0;
+    std::string      pakCode;
+    std::string      pakName;
+    SpeciesMatchKind matchKind = SpeciesMatchKind::DefaultFallback;
+};
+
+struct PakSpeciesInfo {
+    uint16_t    speciesId = 0;
+    std::string code;
+    std::string name;
+    bool        isConifer = false;
+    bool        isDeciduous = false;
+};
+
 class SpeciesMapper {
 public:
     SpeciesMapper() = default;
@@ -70,9 +99,24 @@ public:
 
     void init(const PakAssetData& pak);
 
+    // Runtime species mapping overrides (case-insensitive codes).
+    // Overrides persist across init() calls and take precedence over Direct/Fallback matches.
+    // Returns true if pakSpeciesCode currently exists in the loaded asset pack (or if no pack is loaded yet).
+    bool setSpeciesOverride(const std::string& srcCode, const std::string& pakSpeciesCode);
+    void removeSpeciesOverride(const std::string& srcCode);
+    void clearSpeciesOverrides();
+
+    // Available species baked into the currently loaded asset pack.
+    std::vector<PakSpeciesInfo> availablePakSpecies() const;
+    std::string pakSpeciesCode(uint16_t speciesId) const;
+    std::string pakSpeciesName(uint16_t speciesId) const;
+
+    // Detailed species lookup returning resolved PakSpeciesDesc index, target code, and match kind.
+    SpeciesResolution resolveSpeciesDetailed(const std::string& code) const;
+
     // Resolves a 4-char iLand/EcoViz species code (case-insensitive) to a 0-based
-    // PakSpeciesDesc index, applying built-in European fallback mappings.
-    // Returns false (with a reasonable fallback index still returned) if unknown.
+    // PakSpeciesDesc index, applying runtime overrides and built-in European fallback mappings.
+    // Sets outExactOrKnown=false (with a reasonable fallback index still returned) if unknown.
     uint16_t resolveSpeciesId(const std::string& code, bool* outExactOrKnown = nullptr) const;
 
     bool isConifer(uint16_t speciesId) const;
@@ -110,11 +154,15 @@ public:
     int findDirectSpeciesIndex(const std::string& code) const;
 
 private:
-    std::vector<PakSpeciesDesc>       m_species;
-    std::vector<PakUnderstoryPftDesc> m_pfts;
-    std::vector<PakPrototypeDesc>     m_prototypes;
+    void rebuildOverrideIndices();
+
+    std::vector<PakSpeciesDesc>               m_species;
+    std::vector<PakUnderstoryPftDesc>         m_pfts;
+    std::vector<PakPrototypeDesc>             m_prototypes;
     std::unordered_map<std::string, uint16_t> m_directMap;
     std::unordered_map<std::string, uint16_t> m_fallbackMap;
+    std::unordered_map<std::string, std::string> m_overrideCodes;
+    std::unordered_map<std::string, uint16_t> m_overrideMap;
     uint16_t m_defaultSpeciesId = 0;
 };
 
